@@ -1008,4 +1008,49 @@ mod reflector_tests {
             Ok(())
         );
     }
+
+    /// #1416: pins the documented `ReflectorAdapter::verify_outcome` contract
+    /// — `price >= resolution_price` resolves YES, `price < resolution_price`
+    /// resolves NO, a mismatched `outcome` yields `InvalidSignature`, and a
+    /// `None` from `lastprice` yields `OraclePriceUnavailable`.
+    #[test]
+    fn reflector_verify_outcome_matches_documented_behavior() {
+        let env = Env::default();
+        let contract_id = setup_mock_reflector(&env);
+        let mock_client = MockReflectorClient::new(&env, &contract_id);
+        let adapter = ReflectorAdapter {
+            contract_id,
+            asset: dummy_asset(),
+            resolution_price: 1_000_000,
+        };
+
+        // price >= resolution_price → YES
+        mock_client.set_price(&1_000_000);
+        assert_eq!(
+            adapter.verify_outcome(&env, 1, true, &Bytes::new(&env)),
+            Ok(())
+        );
+        assert_eq!(
+            adapter.verify_outcome(&env, 1, false, &Bytes::new(&env)),
+            Err(ContractError::InvalidSignature)
+        );
+
+        // price < resolution_price → NO
+        mock_client.set_price(&999_999);
+        assert_eq!(
+            adapter.verify_outcome(&env, 1, false, &Bytes::new(&env)),
+            Ok(())
+        );
+        assert_eq!(
+            adapter.verify_outcome(&env, 1, true, &Bytes::new(&env)),
+            Err(ContractError::InvalidSignature)
+        );
+
+        // Documented failure path: `lastprice` returns `None`.
+        mock_client.clear_price();
+        assert_eq!(
+            adapter.verify_outcome(&env, 1, true, &Bytes::new(&env)),
+            Err(ContractError::OraclePriceUnavailable)
+        );
+    }
 }
