@@ -1998,6 +1998,49 @@ fn bonds_below_minimum_are_rejected_without_moving_funds() {
     assert_eq!(balance(&env, &token, &this), BOND);
 }
 
+/// Issue #1410: `propose` holds to its documented behavior — the bond
+/// (>= `MIN_BOND_AMOUNT`) is transferred from the proposer and locked in the
+/// contract, the returned candidate carries the computed `challenge_deadline`
+/// and the evidence URI, and the bond is refunded on finalization.
+#[test]
+fn propose_locks_bond_and_returns_documented_candidate() {
+    let env = Env::default();
+    let (client, _, _, token) = setup(&env);
+    let this = client.address.clone();
+    set_time(&env, 1_000);
+
+    let proposer = Address::generate(&env);
+    fund(&env, &token, &proposer, BOND);
+    let expiry = 1_000 + 10 * DEFAULT_WINDOW;
+
+    let candidate_id = client.propose(
+        &proposer,
+        &7u32,
+        &true,
+        &signature(&env),
+        &expiry,
+        &evidence(&env),
+        &DEFAULT_WINDOW,
+        &BOND,
+    );
+
+    // Bond moved from the proposer and is locked in the contract.
+    assert_eq!(balance(&env, &token, &proposer), 0);
+    assert_eq!(balance(&env, &token, &this), BOND);
+
+    // Returned candidate carries the challenge deadline and evidence URI.
+    let candidate = client.get_candidate(&candidate_id).unwrap();
+    assert_eq!(candidate.challenge_deadline, 1_000 + DEFAULT_WINDOW);
+    assert_eq!(candidate.evidence_uri, evidence(&env));
+    assert_eq!(candidate.status, CandidateStatus::Proposed);
+
+    // Finalization refunds the locked bond to the proposer.
+    set_time(&env, 1_000 + DEFAULT_WINDOW + 1);
+    client.finalize(&proposer, &candidate_id);
+    assert_eq!(balance(&env, &token, &proposer), BOND);
+    assert_eq!(balance(&env, &token, &this), 0);
+}
+
 /// An unchallenged proposal refunds the proposer's bond exactly once and
 /// leaves no residue in the contract.
 #[test]
