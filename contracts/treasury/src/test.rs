@@ -533,6 +533,56 @@ fn withdraw_fees_insufficient_balance_is_checked_before_token_transfer() {
     assert_eq!(balance(&s.env, &s.token, &recipient), 0);
 }
 
+// ── Issue #1394: collect_fee records per-token balances keyed by mint ────────
+
+/// `collect_fee` records a protocol fee from a registered market contract and
+/// keeps an independent balance per `token` mint (#484), so fees paid in
+/// different collateral tokens never collide. An unregistered caller is
+/// rejected with `CallerNotMarket` and records nothing.
+#[test]
+fn collect_fee_tracks_independent_balances_per_token_mint() {
+    let s = setup();
+    let token_a = s.token.clone();
+    let token_b = create_token(&s.env);
+
+    let fee_a = 1_000i128;
+    let fee_b = 2_500i128;
+
+    s.client.collect_fee(&s.market, &token_a, &1u32, &fee_a);
+    s.client.collect_fee(&s.market, &token_b, &2u32, &fee_b);
+
+    // Each mint has its own custodied balance and cumulative counter.
+    assert_eq!(s.client.token_balance(&token_a), fee_a);
+    assert_eq!(s.client.token_balance(&token_b), fee_b);
+    assert_eq!(s.client.get_cumulative_fees(&token_a), fee_a);
+    assert_eq!(s.client.get_cumulative_fees(&token_b), fee_b);
+    // The global counter sums both mints.
+    assert_eq!(s.client.total_collected(), fee_a + fee_b);
+
+    // Both mints are registered as fee-bearing tokens.
+    let fee_tokens = s.client.list_fee_tokens();
+    assert!(fee_tokens.contains(&token_a));
+    assert!(fee_tokens.contains(&token_b));
+    assert_eq!(fee_tokens.len(), 2);
+
+    // A further fee in `token_a` only moves `token_a`'s balance.
+    s.client.collect_fee(&s.market, &token_a, &1u32, &fee_a);
+    assert_eq!(s.client.token_balance(&token_a), fee_a * 2);
+    assert_eq!(s.client.token_balance(&token_b), fee_b);
+
+    // Failure path: an unregistered caller is rejected and records nothing.
+    let stranger = Address::generate(&s.env);
+    let err = s
+        .client
+        .try_collect_fee(&stranger, &token_b, &2u32, &fee_b)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, TreasuryError::CallerNotMarket);
+    assert_eq!(s.client.token_balance(&token_b), fee_b);
+    assert_eq!(s.client.get_cumulative_fees(&token_b), fee_b);
+    assert_eq!(s.client.total_collected(), fee_a * 2 + fee_b);
+}
+
 // ── Issue #1190: withdraw_fees rejects non-admin, bad amounts, overdraw ──
 
 /// A non-admin caller gets `Unauthorized`, a non-positive amount gets
