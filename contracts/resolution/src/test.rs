@@ -1386,6 +1386,33 @@ fn propose_rejects_when_market_has_disabled_v1() {
     assert!(client.get_candidate_id_for_market(&1u32).is_none());
 }
 
+/// The mock market's `verify_signature` accepts any signature except the
+/// reserved all-zero one, and rejects outright once V1 has been disabled via
+/// `set_v1_disabled` (#1404).
+#[test]
+fn verify_signature_accepts_non_zero_and_rejects_zero_or_v1_disabled() {
+    let env = Env::default();
+    let (_, _, market_contract, _) = setup(&env);
+    let market = MockMarketClient::new(&env, &market_contract);
+
+    // Any non-zero signature is accepted.
+    assert_eq!(market.try_verify_signature(&1u32, &true, &signature(&env)), Ok(Ok(())));
+
+    // The reserved all-zero signature is rejected.
+    let zero = BytesN::from_array(&env, &[0u8; 64]);
+    assert_eq!(
+        market.try_verify_signature(&1u32, &true, &zero),
+        Err(Ok(ContractError::Unauthorized))
+    );
+
+    // Once V1 is disabled, even a valid non-zero signature is rejected.
+    market.set_v1_disabled(&true);
+    assert_eq!(
+        market.try_verify_signature(&1u32, &true, &signature(&env)),
+        Err(Ok(ContractError::Unauthorized))
+    );
+}
+
 /// `finalize` must invoke the market contract's `resolve_market` with the
 /// real production signature — `(resolver, market_id: String, outcome,
 /// signature, expires_at)` — not the stale 3-argument shape that predated
