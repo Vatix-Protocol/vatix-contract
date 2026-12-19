@@ -391,6 +391,69 @@ fn remove_market_for_absent_address_is_a_noop() {
     assert!(after.contains(&s.market));
 }
 
+// ── #1398: remove_market documented behavior ────────────────────────────────
+
+#[test]
+fn remove_market_revokes_collect_fee_authorization() {
+    let s = setup();
+    let extra = Address::generate(&s.env);
+
+    s.client.add_market(&s.admin, &extra);
+    assert!(s.client.is_authorized_market(&extra));
+
+    s.client.remove_market(&s.admin, &extra);
+
+    assert!(!s.client.is_authorized_market(&extra));
+    assert!(!s.client.list_markets().contains(&extra));
+    // The market registered at `initialize` is untouched.
+    assert!(s.client.is_authorized_market(&s.market));
+
+    let err = s
+        .client
+        .try_collect_fee(&extra, &s.token, &1u32, &1_000i128)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, TreasuryError::CallerNotMarket);
+}
+
+#[test]
+fn remove_market_unknown_market_preserves_registry() {
+    let s = setup();
+    let extra = Address::generate(&s.env);
+    let absent = Address::generate(&s.env);
+
+    s.client.add_market(&s.admin, &extra);
+    let before = s.client.list_markets();
+
+    s.client.remove_market(&s.admin, &absent);
+
+    let after = s.client.list_markets();
+    assert_eq!(before, after);
+    assert!(after.contains(&s.market));
+    assert!(after.contains(&extra));
+    assert!(!after.contains(&absent));
+}
+
+#[test]
+fn remove_market_rejects_non_admin_and_preserves_registry() {
+    let s = setup();
+    let attacker = Address::generate(&s.env);
+    let extra = Address::generate(&s.env);
+
+    s.client.add_market(&s.admin, &extra);
+    let before = s.client.list_markets();
+
+    let err = s
+        .client
+        .try_remove_market(&attacker, &extra)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, TreasuryError::Unauthorized);
+
+    assert_eq!(s.client.list_markets(), before);
+    assert!(s.client.is_authorized_market(&extra));
+}
+
 // ── #1020: TotalCollected / CumulativeFees monotonicity ──────────────────────
 
 #[test]
