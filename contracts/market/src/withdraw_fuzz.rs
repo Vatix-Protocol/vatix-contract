@@ -947,6 +947,38 @@ mod fee_rounding_invariants {
             }
         }
 
+        /// Focused check of the documented contract of
+        /// `prop_fee_rounding_never_overflows_or_exceeds_amount`: for every
+        /// valid `(amount, fee_rate_bps)` pair the fee never overflows, never
+        /// exceeds `amount`, and the floor-division dust rule
+        /// (`amount * bps == fee * 10_000 + dust`, `0 <= dust < 10_000`) holds.
+        #[test]
+        fn prop_fee_rounding_documented_behavior_holds(
+            amount in 1i128..=10_000_000_000i128,
+            fee_rate_bps in 0i128..=10_000i128,
+        ) {
+            let fee_amount = validation::calculate_fee(amount, fee_rate_bps)
+                .expect("calculate_fee must not error for valid inputs");
+
+            // Never overflows: the fee is representable and non-negative.
+            prop_assert!(fee_amount >= 0, "fee_amount={fee_amount} negative");
+
+            // Never exceeds the amount it is charged on.
+            prop_assert!(fee_amount <= amount,
+                "fee_amount={fee_amount} exceeds amount={amount} at bps={fee_rate_bps}");
+
+            // Floor-division dust rule: the remainder is strictly below 10_000.
+            let product = amount.checked_mul(fee_rate_bps)
+                .expect("amount * fee_rate_bps must not overflow in this range");
+            let dust = product - fee_amount * 10_000;
+            prop_assert!((0..10_000).contains(&dust),
+                "dust={dust} out of [0, 10_000) for amount={amount} bps={fee_rate_bps}");
+
+            // The on-top-of deduction (amount + fee) must not overflow either.
+            prop_assert!(amount.checked_add(fee_amount).is_some(),
+                "amount + fee_amount overflowed for amount={amount} fee={fee_amount}");
+        }
+
         /// At the maximum fee rate (10_000 bps = 100%), fee_amount must equal
         /// amount exactly (no rounding loss at the boundary rate).
         #[test]
@@ -959,6 +991,22 @@ mod fee_rounding_invariants {
                 "expected fee_amount == amount at 10_000 bps, got fee={} amount={}", fee_amount, amount);
         }
 
+        /// #1446: focused regression for `prop_fee_rounding_max_bps_equals_amount`.
+        /// At the maximum fee rate (10_000 bps = 100%) the fee must equal the
+        /// amount exactly — no rounding loss at the boundary rate. Fails if
+        /// that documented behavior is removed from `calculate_fee`.
+        #[test]
+        fn prop_fee_rounding_max_bps_equals_amount_regression() {
+            for amount in [1i128, 2, 9_999, 10_000, 10_001, 123_456_789, 10_000_000_000] {
+                let fee_amount = validation::calculate_fee(amount, 10_000i128)
+                    .expect("calculate_fee must not error for valid inputs");
+                assert_eq!(
+                    fee_amount, amount,
+                    "expected fee_amount == amount at 10_000 bps, got fee={fee_amount} amount={amount}"
+                );
+            }
+        }
+
         /// At a zero fee rate, fee_amount must always be exactly zero
         /// regardless of amount (including near the amount ceiling).
         #[test]
@@ -969,6 +1017,82 @@ mod fee_rounding_invariants {
                 .expect("calculate_fee must not error for valid inputs");
             prop_assert_eq!(fee_amount, 0,
                 "expected fee_amount == 0 at 0 bps, got fee={} for amount={}", fee_amount, amount);
+        }
+    }
+
+    /// #1444: pins the documented near-zero behavior of
+    /// `prop_fee_rounding_near_zero_amount` — for amounts in 1..=1000 stroops
+    /// the fee is always in `[0, amount]`, and at the smallest nonzero rate
+    /// (1 bps) every such amount floors the fee to exactly zero.
+    #[test]
+    fn near_zero_amount_fee_rounds_down_to_zero() {
+        for amount in 1i128..=1_000i128 {
+            let fee_amount = validation::calculate_fee(amount, 1i128)
+                .expect("calculate_fee must not error for valid inputs");
+            assert_eq!(
+                fee_amount, 0,
+                "expected fee to floor to 0 for amount={amount} at 1 bps"
+            );
+
+            for fee_rate_bps in 0i128..=10_000i128 {
+                let fee_amount = validation::calculate_fee(amount, fee_rate_bps)
+                    .expect("calculate_fee must not error for valid inputs");
+                assert!(fee_amount >= 0, "fee_amount={fee_amount} negative");
+                assert!(
+                    fee_amount <= amount,
+                    "fee_amount={fee_amount} exceeds amount={amount} at bps={fee_rate_bps}"
+                );
+            }
+        }
+    }
+
+    /// #1445: pins the documented near-max behavior of
+    /// `prop_fee_rounding_near_max_amount`. Near the
+    /// `validate_amount_reasonable` ceiling (`i128::MAX / 2`) the product
+    /// `amount * fee_rate_bps` exceeds `i128::MAX` for any bps beyond single
+    /// digits, so `calculate_fee` must fail closed with `ArithmeticOverflow`
+    /// (via `checked_mul`) rather than panic or wrap; when the product fits,
+    /// the fee must floor-divide correctly.
+    #[test]
+    fn near_max_amount_fee_rounding_documented_behavior() {
+        let ceiling = validation::MAX_REASONABLE_AMOUNT;
+        let amounts = [
+            ceiling - 10_000_000_000i128,
+            ceiling - 1,
+            ceiling,
+        ];
+
+        for amount in amounts {
+            validation::validate_collateral_amount(amount)
+                .expect("amount must be within the validated reasonable range");
+
+            for fee_rate_bps in 0i128..=10_000i128 {
+                let result = validation::calculate_fee(amount, fee_rate_bps);
+
+                match amount.checked_mul(fee_rate_bps) {
+                    Some(product) => {
+                        let fee_amount = result.expect(
+                            "calculate_fee must succeed when amount * fee_rate_bps fits in i128",
+                        );
+                        assert!(
+                            fee_amount >= 0 && fee_amount <= amount,
+                            "fee_amount={fee_amount} out of [0, {amount}] at bps={fee_rate_bps}"
+                        );
+                        assert_eq!(
+                            fee_amount,
+                            product / 10_000,
+                            "expected floor division for amount={amount} bps={fee_rate_bps}"
+                        );
+                    }
+                    None => {
+                        assert_eq!(
+                            result,
+                            Err(ContractError::ArithmeticOverflow),
+                            "expected ArithmeticOverflow for amount={amount} bps={fee_rate_bps}, got {result:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 }
