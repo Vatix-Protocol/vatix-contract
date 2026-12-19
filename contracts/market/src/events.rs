@@ -2303,6 +2303,10 @@ mod tests {
         assert_eq!(topic2, market_id);
 
         let data: Map<Symbol, Val> = event.2.try_into_val(&env).unwrap();
+        // Pin the full documented payload: exactly `admin`, `old_oracle_pubkey`,
+        // `new_oracle_pubkey` and `updated_at`, so a change that drops (or adds)
+        // a field fails this focused regression test.
+        assert_eq!(data.len(), 4);
         let admin_val: Address = data.get(Symbol::new(&env, "admin")).unwrap().into_val(&env);
         let old_val: BytesN<32> = data
             .get(Symbol::new(&env, "old_oracle_pubkey"))
