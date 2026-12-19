@@ -1737,13 +1737,16 @@ fn slash_collateral_rejects_zero_balance() {
         client.try_slash_collateral(&admin, &proposer, &token, &recipient),
         Err(Ok(ContractError::InsufficientCollateral))
     );
+    // No double-slash: the balance stays zero and nothing reaches the recipient.
+    assert_eq!(client.get_proposer_collateral(&proposer), 0i128);
+    assert_eq!(balance(&env, &token, &recipient), 0i128);
 }
 
 /// Only the registered admin may call `slash_collateral`.
 #[test]
 fn slash_collateral_rejects_non_admin() {
     let env = Env::default();
-    let (client, _admin, _market_contract, token) = setup(&env);
+    let (client, admin, _market_contract, token) = setup(&env);
 
     let proposer = Address::generate(&env);
     let stranger = Address::generate(&env);
@@ -1752,12 +1755,20 @@ fn slash_collateral_rejects_non_admin() {
     fund(&env, &token, &proposer, 10_000_000i128);
     client.deposit_collateral(&proposer, &token, &10_000_000i128);
 
-    assert_eq!(
-        client.try_slash_collateral(&stranger, &proposer, &token, &recipient),
-        Err(Ok(ContractError::NotAdmin))
-    );
+    // Non-admin callers are rejected with the documented admin-only error.
+    let err = client
+        .try_slash_collateral(&stranger, &proposer, &token, &recipient)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::NotAdmin);
     // Balance must be unchanged.
     assert_eq!(client.get_proposer_collateral(&proposer), 10_000_000i128);
+
+    // The registered admin may still slash the same collateral.
+    let slashed = client.slash_collateral(&admin, &proposer, &token, &recipient);
+    assert_eq!(slashed, 10_000_000i128);
+    assert_eq!(client.get_proposer_collateral(&proposer), 0i128);
+    assert_eq!(balance(&env, &token, &recipient), 10_000_000i128);
 }
 
 /// `slash_collateral` must emit a `CollateralSlashed` event. We verify the
@@ -2268,6 +2279,49 @@ fn bonds_below_minimum_are_rejected_without_moving_funds() {
     );
     assert_eq!(balance(&env, &token, &challenger), BOND);
     assert_eq!(balance(&env, &token, &this), BOND);
+}
+
+/// Issue #1410: `propose` holds to its documented behavior — the bond
+/// (>= `MIN_BOND_AMOUNT`) is transferred from the proposer and locked in the
+/// contract, the returned candidate carries the computed `challenge_deadline`
+/// and the evidence URI, and the bond is refunded on finalization.
+#[test]
+fn propose_locks_bond_and_returns_documented_candidate() {
+    let env = Env::default();
+    let (client, _, _, token) = setup(&env);
+    let this = client.address.clone();
+    set_time(&env, 1_000);
+
+    let proposer = Address::generate(&env);
+    fund(&env, &token, &proposer, BOND);
+    let expiry = 1_000 + 10 * DEFAULT_WINDOW;
+
+    let candidate_id = client.propose(
+        &proposer,
+        &7u32,
+        &true,
+        &signature(&env),
+        &expiry,
+        &evidence(&env),
+        &DEFAULT_WINDOW,
+        &BOND,
+    );
+
+    // Bond moved from the proposer and is locked in the contract.
+    assert_eq!(balance(&env, &token, &proposer), 0);
+    assert_eq!(balance(&env, &token, &this), BOND);
+
+    // Returned candidate carries the challenge deadline and evidence URI.
+    let candidate = client.get_candidate(&candidate_id).unwrap();
+    assert_eq!(candidate.challenge_deadline, 1_000 + DEFAULT_WINDOW);
+    assert_eq!(candidate.evidence_uri, evidence(&env));
+    assert_eq!(candidate.status, CandidateStatus::Proposed);
+
+    // Finalization refunds the locked bond to the proposer.
+    set_time(&env, 1_000 + DEFAULT_WINDOW + 1);
+    client.finalize(&proposer, &candidate_id);
+    assert_eq!(balance(&env, &token, &proposer), BOND);
+    assert_eq!(balance(&env, &token, &this), 0);
 }
 
 /// An unchallenged proposal refunds the proposer's bond exactly once and
