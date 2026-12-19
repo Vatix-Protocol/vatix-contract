@@ -1230,6 +1230,51 @@ mod test {
         assert_eq!(err, crate::error::ContractError::OracleMessageExpired);
     }
 
+    /// An oracle message whose `expires_at` is already in the past must be
+    /// rejected with `OracleMessageExpired` (#24) — the documented expiry
+    /// rejection behavior of `resolve_market`.
+    #[test]
+    fn resolve_market_rejects_expired_oracle_message_documented_behavior() {
+        let (env, admin, client, contract_id) = create_test_contract();
+
+        let question = String::from_str(&env, "Documented expiry rejection test");
+        let end_time = env.ledger().timestamp() + 86_400;
+        let market_id = 1u32;
+        let outcome = true;
+        let (oracle_pubkey, signature) = generate_test_keypair_and_sign(&env, market_id, outcome);
+
+        client.initialize_market(
+            &admin,
+            &question,
+            &end_time,
+            &oracle_pubkey,
+            &Address::generate(&env),
+            &None,
+        );
+
+        // expires_at is strictly in the past relative to the ledger timestamp.
+        let expires_at: u64 = env.ledger().timestamp() + 60;
+        env.ledger().set_timestamp(expires_at + 1);
+
+        let resolver = Address::generate(&env);
+        let market_id_str = String::from_str(&env, "1");
+        let err = client
+            .try_resolve_market(&resolver, &market_id_str, &outcome, &signature, &expires_at)
+            .unwrap_err()
+            .unwrap();
+
+        assert_eq!(
+            err,
+            crate::error::ContractError::OracleMessageExpired,
+            "oracle message with expires_at in the past must be rejected with OracleMessageExpired (#24)"
+        );
+
+        // The rejected call must not resolve the market.
+        let market = get_market_from_storage(&env, &contract_id, market_id);
+        assert_eq!(market.status, MarketStatus::Active);
+        assert_eq!(market.result, None);
+    }
+
     /// Market must remain `Active` (no state mutation) when `resolve_market`
     /// returns `OracleMessageExpired`.
     #[test]
