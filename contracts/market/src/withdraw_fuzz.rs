@@ -1189,4 +1189,42 @@ mod deposit_withdraw_sequences {
             h.position().total_deposited
         );
     }
+
+    /// Focused coverage for `repeated_round_trips_at_max_fee_stay_non_negative`:
+    /// repeated full round-trips at a 100 % fee never push `total_deposited`
+    /// below zero, and the position never becomes over-withdrawable.
+    #[test]
+    fn repeated_round_trips_at_max_fee_never_go_negative() {
+        let h = Harness::new(10_000, false, true);
+        let deposit = 1_001i128;
+        let mut routed = 0i128;
+
+        for round in 0..5 {
+            h.client.deposit_collateral(&h.user, &h.market_id, &deposit);
+            h.skip_cooldown();
+
+            let max = h.max_withdrawable();
+            assert!(max > 0, "round {round}: expected a withdrawable amount");
+            assert_eq!(h.try_withdraw(max), Ok(()));
+
+            routed += h.fee(max);
+            let p = h.position();
+            // The documented invariant: total_deposited never goes negative.
+            assert!(
+                p.total_deposited >= 0,
+                "round {round}: total_deposited went negative: {}",
+                p.total_deposited
+            );
+            assert!(p.locked_collateral <= p.total_deposited);
+            // At 100 % fee the whole deposit is routed to the treasury, so the
+            // position is drained to exactly zero and nothing more is withdrawable.
+            assert_eq!(p.total_deposited, 0);
+            assert_eq!(h.try_withdraw(1), Err(ContractError::InsufficientCollateral));
+        }
+
+        let treasury = h.treasury.as_ref().unwrap();
+        assert_eq!(h.token.balance(treasury), routed);
+        assert_eq!(h.token.balance(&h.market_addr), 0);
+        assert_eq!(h.position().total_deposited, 0);
+    }
 }
