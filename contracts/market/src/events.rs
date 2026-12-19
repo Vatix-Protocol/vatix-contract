@@ -2297,4 +2297,44 @@ mod tests {
         assert!(!enabled_val2);
         assert_eq!(configured_at_val2, configured_at + 1);
     }
+
+    #[test]
+    fn test_emit_fee_waiver_removed() {
+        let env = Env::default();
+        let contract_id = env.register(MarketContract, ());
+        let removed_at = 1_700_000_000u64;
+        env.ledger().set_timestamp(removed_at);
+
+        let account = Address::generate(&env);
+        let admin = Address::generate(&env);
+
+        env.as_contract(&contract_id, || {
+            emit_fee_waiver_removed(&env, &account, &admin);
+        });
+
+        let events = env.events().all();
+        assert_eq!(events.len(), 1);
+
+        let event = events.first().unwrap();
+        let topics = &event.1;
+        assert_eq!(topics.len(), 2);
+
+        let topic0: Symbol = topics.get(0).unwrap().into_val(&env);
+        assert_eq!(topic0, Symbol::new(&env, "fee_waiver_removed"));
+
+        let topic1: Address = topics.get(1).unwrap().into_val(&env);
+        assert_eq!(topic1, account);
+
+        let data: Map<Symbol, Val> = event.2.try_into_val(&env).unwrap();
+        let admin_val: Address = data
+            .get(Symbol::new(&env, "admin"))
+            .unwrap()
+            .into_val(&env);
+        let removed_at_val: u64 = data
+            .get(Symbol::new(&env, "removed_at"))
+            .unwrap()
+            .into_val(&env);
+        assert_eq!(admin_val, admin);
+        assert_eq!(removed_at_val, removed_at);
+    }
 }
