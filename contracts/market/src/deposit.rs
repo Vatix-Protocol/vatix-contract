@@ -1003,4 +1003,146 @@ mod tests {
         });
         assert!(result.is_ok());
     }
+
+    // --- #1360: deposit_collateral documented behavior ---
+
+    /// Holds `deposit_collateral` to its documented flow end to end:
+    /// authorization, validation, USDC transfer, state update and the
+    /// `CollateralDeposited` event. Fails if any documented step is removed.
+    #[test]
+    fn test_deposit_collateral_documented_behavior() {
+        use soroban_sdk::testutils::{Events as _, Ledger as _};
+        use soroban_sdk::token::Client as TokenClient;
+        use soroban_sdk::{IntoVal, Map, Symbol, TryIntoVal, Val};
+
+        let env = setup_env();
+        let user = Address::generate(&env);
+        let market_id = 1;
+        let token_admin = Address::generate(&env);
+        let token = env.register_stellar_asset_contract_v2(token_admin.clone());
+        let collateral_token = token.address();
+        let contract_id = env.register(crate::MarketContract, ());
+
+        let market = create_test_market(&env, market_id, &collateral_token);
+        env.as_contract(&contract_id, || {
+            storage::set_version(&env);
+            storage::set_market(&env, market_id, &market).unwrap();
+        });
+
+        env.mock_all_auths();
+        let amount = 10_000_000i128; // MIN_DEPOSIT_AMOUNT
+        StellarAssetClient::new(&env, &collateral_token).mint(&user, &amount);
+        env.ledger().set_timestamp(500);
+
+        let result = env.as_contract(&contract_id, || {
+            deposit_collateral(env.clone(), user.clone(), market_id, amount)
+        });
+        assert_eq!(result, Ok(()));
+
+        // Authorization: the user's signature was required for this call.
+        assert!(
+            env.auths().iter().any(|(addr, _)| *addr == user),
+            "deposit_collateral must require the user's authorization"
+        );
+
+        // USDC transfer: the contract received the deposited amount.
+        let contract_balance =
+            TokenClient::new(&env, &collateral_token).balance(&contract_id);
+        assert_eq!(contract_balance, amount);
+
+        // State update: protocol-wide balance, per-market position, participant
+        // list and deposit timestamp are all persisted.
+        env.as_contract(&contract_id, || {
+            assert_eq!(storage::get_collateral_balance(&env, &user), amount);
+            let position = storage::get_position(&env, market_id, &user)
+                .unwrap()
+                .expect("position should exist");
+            assert_eq!(position.total_deposited, amount);
+            assert_eq!(position.locked_collateral, 0);
+            assert_eq!(storage::get_last_deposit_time(&env, market_id, &user), Some(500));
+            assert!(storage::get_market_participants(&env, market_id).contains(&user));
+        });
+
+        // Event emission: CollateralDeposited carries user, market_id, amount
+        // and new_total.
+        let events = env.events().all();
+        let last = events.last().unwrap();
+        let topic0: Symbol = last.1.get(0).unwrap().into_val(&env);
+        assert_eq!(topic0, Symbol::new(&env, "collateral_deposited"));
+        let event_user: Address = last.1.get(2).unwrap().into_val(&env);
+        assert_eq!(event_user, user);
+        let event_market: u32 = last.1.get(3).unwrap().into_val(&env);
+        assert_eq!(event_market, market_id);
+        let data: Map<Symbol, Val> = last.2.clone().try_into_val(&env).unwrap();
+        let event_amount: i128 = data.get(Symbol::new(&env, "amount")).unwrap().into_val(&env);
+        let new_total: i128 = data
+            .get(Symbol::new(&env, "new_total"))
+            .unwrap()
+            .into_val(&env);
+        assert_eq!(event_amount, amount);
+        assert_eq!(new_total, amount);
+    }
+
+    /// Documented failure path: an amount below `MIN_DEPOSIT_AMOUNT` is
+    /// rejected with `BelowMinDeposit` and moves no USDC.
+    #[test]
+    fn test_deposit_collateral_below_min_deposit_rejected() {
+        let env = setup_env();
+        let user = Address::generate(&env);
+        let market_id = 1;
+        let token_admin = Address::generate(&env);
+        let token = env.register_stellar_asset_contract_v2(token_admin.clone());
+        let collateral_token = token.address();
+        let contract_id = env.register(crate::MarketContract, ());
+
+        let market = create_test_market(&env, market_id, &collateral_token);
+        env.as_contract(&contract_id, || {
+            storage::set_version(&env);
+            storage::set_market(&env, market_id, &market).unwrap();
+        });
+
+        env.mock_all_auths();
+        let below_min = validation::MIN_DEPOSIT_AMOUNT - 1;
+        StellarAssetClient::new(&env, &collateral_token).mint(&user, &below_min);
+
+        let result = env.as_contract(&contract_id, || {
+            deposit_collateral(env.clone(), user.clone(), market_id, below_min)
+        });
+        assert_eq!(result, Err(ContractError::BelowMinDeposit));
+
+        // No USDC moved and no collateral credited.
+        let user_balance = soroban_sdk::token::Client::new(&env, &collateral_token)
+            .balance(&user);
+        assert_eq!(user_balance, below_min);
+        env.as_contract(&contract_id, || {
+            assert_eq!(storage::get_collateral_balance(&env, &user), 0);
+        });
+    }
+
+    /// Documented failure path: deposits are blocked outside `EmergencyMode::Normal`.
+    #[test]
+    fn test_deposit_collateral_blocked_in_emergency_mode() {
+        let env = setup_env();
+        let user = Address::generate(&env);
+        let market_id = 1;
+        let token_admin = Address::generate(&env);
+        let token = env.register_stellar_asset_contract_v2(token_admin.clone());
+        let collateral_token = token.address();
+        let contract_id = env.register(crate::MarketContract, ());
+
+        let market = create_test_market(&env, market_id, &collateral_token);
+        env.as_contract(&contract_id, || {
+            storage::set_version(&env);
+            storage::set_market(&env, market_id, &market).unwrap();
+            storage::set_emergency_mode(&env, &crate::types::EmergencyMode::TradingHalted);
+        });
+
+        env.mock_all_auths();
+        StellarAssetClient::new(&env, &collateral_token).mint(&user, &10_000_000);
+
+        let result = env.as_contract(&contract_id, || {
+            deposit_collateral(env.clone(), user.clone(), market_id, 10_000_000)
+        });
+        assert_eq!(result, Err(ContractError::EmergencyModeActive));
+    }
 }

@@ -2183,4 +2183,52 @@ mod tests {
         assert_eq!(new_val, new_key);
         assert_eq!(updated_val, updated_at);
     }
+
+    /// #1359: `emit_fee_retained_no_treasury` must publish exactly one
+    /// `fee_retained_no_treasury` event carrying the full retained fee, so the
+    /// "treasury unset" path stays observable on-chain (the fee is never
+    /// dropped or burned). Locks the wire shape: topics
+    /// `[event_name, version, market_id, user]` and a single `fee_amount` field.
+    #[test]
+    fn test_emit_fee_retained_no_treasury_documented_behavior() {
+        let env = Env::default();
+        let contract_id = env.register(MarketContract, ());
+
+        let market_id = 9u32;
+        let user = Address::generate(&env);
+        let fee_amount = 1_234i128; // non-zero fee retained in the contract
+
+        env.as_contract(&contract_id, || {
+            emit_fee_retained_no_treasury(&env, market_id, &user, fee_amount);
+        });
+
+        let events = env.events().all();
+        assert_eq!(events.len(), 1);
+
+        let event = events.first().unwrap();
+        assert_eq!(event.0, contract_id);
+
+        let topics = &event.1;
+        assert_eq!(topics.len(), 4);
+
+        let topic0: Symbol = topics.get(0).unwrap().into_val(&env);
+        assert_eq!(topic0, Symbol::new(&env, "fee_retained_no_treasury"));
+
+        let topic1: u32 = topics.get(1).unwrap().into_val(&env);
+        assert_eq!(topic1, EVENT_VERSION);
+
+        let topic2: u32 = topics.get(2).unwrap().into_val(&env);
+        assert_eq!(topic2, market_id);
+
+        let topic3: Address = topics.get(3).unwrap().into_val(&env);
+        assert_eq!(topic3, user);
+
+        let data: Map<Symbol, Val> = event.2.try_into_val(&env).unwrap();
+        assert_eq!(data.len(), 1);
+        let fee_val: i128 = data
+            .get(Symbol::new(&env, "fee_amount"))
+            .unwrap()
+            .into_val(&env);
+        assert_eq!(fee_val, fee_amount);
+    }
 }

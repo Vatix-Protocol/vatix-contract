@@ -785,20 +785,28 @@ fn shrinking_default_does_not_move_existing_candidate_deadline() {
         &proposed_window,
         &BOND,
     );
-    let deadline_before = client
-        .get_candidate(&candidate_id)
-        .unwrap()
-        .challenge_deadline;
+    let candidate_before = client.get_candidate(&candidate_id).unwrap();
+    let deadline_before = candidate_before.challenge_deadline;
+    // The deadline is pinned to the caller-supplied window at proposal time.
+    assert_eq!(
+        deadline_before,
+        candidate_before.proposed_at + proposed_window
+    );
 
     // Shrink the default to its minimum -- if this had any binding effect on
     // live candidates, the deadline read below would move.
     client.set_default_challenge_window(&admin, &60);
+    assert_eq!(client.get_default_challenge_window(), 60);
 
     let deadline_after = client
         .get_candidate(&candidate_id)
         .unwrap()
         .challenge_deadline;
     assert_eq!(deadline_before, deadline_after);
+    assert_eq!(
+        deadline_after,
+        candidate_before.proposed_at + proposed_window
+    );
 }
 
 /// Regression for #723, other half: shrinking the default must not clamp or
@@ -1368,22 +1376,51 @@ fn propose_rejects_when_market_has_disabled_v1() {
 
     let proposer = Address::generate(&env);
     fund(&env, &token, &proposer, BOND);
-    let err = client
-        .try_propose(
-            &proposer,
-            &1u32,
-            &true,
-            &signature(&env),
-            &(env.ledger().timestamp() + 60),
-            &evidence(&env),
-            &60,
-            &BOND,
-        )
-        .unwrap_err()
-        .unwrap();
-    assert_eq!(err, ContractError::Unauthorized);
+    let expiry = env.ledger().timestamp() + MIN_WINDOW + 3_600;
+    let result = client.try_propose(
+        &proposer,
+        &1u32,
+        &true,
+        &signature(&env),
+        &expiry,
+        &evidence(&env),
+        &MIN_WINDOW,
+        &BOND,
+    );
+    assert_eq!(
+        result,
+        Err(Ok(ContractError::Unauthorized)),
+        "propose must fail closed with Unauthorized when the market has disabled V1 signatures"
+    );
     // No candidate should have been recorded for the market.
     assert!(client.get_candidate_id_for_market(&1u32).is_none());
+}
+
+/// The mock market's `verify_signature` accepts any signature except the
+/// reserved all-zero one, and rejects outright once V1 has been disabled via
+/// `set_v1_disabled` (#1404).
+#[test]
+fn verify_signature_accepts_non_zero_and_rejects_zero_or_v1_disabled() {
+    let env = Env::default();
+    let (_, _, market_contract, _) = setup(&env);
+    let market = MockMarketClient::new(&env, &market_contract);
+
+    // Any non-zero signature is accepted.
+    assert_eq!(market.try_verify_signature(&1u32, &true, &signature(&env)), Ok(Ok(())));
+
+    // The reserved all-zero signature is rejected.
+    let zero = BytesN::from_array(&env, &[0u8; 64]);
+    assert_eq!(
+        market.try_verify_signature(&1u32, &true, &zero),
+        Err(Ok(ContractError::Unauthorized))
+    );
+
+    // Once V1 is disabled, even a valid non-zero signature is rejected.
+    market.set_v1_disabled(&true);
+    assert_eq!(
+        market.try_verify_signature(&1u32, &true, &signature(&env)),
+        Err(Ok(ContractError::Unauthorized))
+    );
 }
 
 /// `finalize` must invoke the market contract's `resolve_market` with the
@@ -1948,6 +1985,102 @@ fn dispute_then_finalize_settles_bonds_and_resolves_market() {
     );
     assert_eq!(balance(&env, &token, &proposer), BOND + reward);
     assert_eq!(balance(&env, &token, &this), treasury_cut);
+}
+
+/// `arbitrate_uphold_proposer` is admin-only, timelocked after
+/// `MAX_APPEAL_ROUNDS` and `ARBITRATION_TIMELOCK_SECONDS`, settles bonds
+/// exactly like `finalize` (proposer refunded, every challenger slashed) and
+/// invokes `resolve_market` with the candidate's signed outcome.
+#[test]
+fn arbitrate_uphold_proposer_is_admin_only_timelocked_and_settles_like_finalize() {
+    let env = Env::default();
+    let (client, admin, market_contract, token) = setup(&env);
+    let this = client.address.clone();
+    set_time(&env, 1_000);
+
+    let proposer = Address::generate(&env);
+    let challenger = Address::generate(&env);
+    fund(&env, &token, &proposer, BOND);
+    fund(&env, &token, &challenger, BOND);
+    let expiry = 1_000 + 10 * DEFAULT_WINDOW;
+    let candidate_id = client.propose(
+        &proposer,
+        &7u32,
+        &true,
+        &signature(&env),
+        &expiry,
+        &evidence(&env),
+        &DEFAULT_WINDOW,
+        &BOND,
+    );
+    client.challenge(
+        &challenger,
+        &candidate_id,
+        &String::from_str(&env, "ipfs://dispute"),
+        &BOND,
+    );
+
+    // Admin-only: a non-admin caller is rejected and moves no funds.
+    let stranger = Address::generate(&env);
+    assert_eq!(
+        client.try_arbitrate_uphold_proposer(&stranger, &candidate_id),
+        Err(Ok(ContractError::NotAdmin))
+    );
+    assert_eq!(balance(&env, &token, &proposer), 0);
+    assert_eq!(balance(&env, &token, &this), 2 * BOND);
+
+    // Timelocked: rejected before ARBITRATION_TIMELOCK_SECONDS elapse.
+    set_time(&env, 1_000 + DEFAULT_WINDOW + 1);
+    assert_eq!(
+        client.try_arbitrate_uphold_proposer(&admin, &candidate_id),
+        Err(Ok(ContractError::ArbitrationTimelockNotElapsed))
+    );
+
+    // Not arbitrable while the candidate is not Challenged.
+    let unchallenged = client.propose(
+        &proposer,
+        &8u32,
+        &true,
+        &signature(&env),
+        &expiry,
+        &evidence(&env),
+        &DEFAULT_WINDOW,
+        &BOND,
+    );
+    set_time(&env, 1_000 + DEFAULT_WINDOW + 172_800 + 1);
+    assert_eq!(
+        client.try_arbitrate_uphold_proposer(&admin, &unchallenged),
+        Err(Ok(ContractError::NotArbitrable))
+    );
+
+    // Past the timelock the admin upholds the proposer.
+    let upheld = client.arbitrate_uphold_proposer(&admin, &candidate_id);
+    assert_eq!(upheld.status, CandidateStatus::Finalized);
+    assert_eq!(upheld.outcome, true);
+    assert_eq!(upheld.finalized_at, Some(env.ledger().timestamp()));
+
+    // Bond settlement mirrors `finalize`: proposer refunded, challenger slashed.
+    let reward = BOND * 5_000 / 10_000;
+    let burned = BOND * 2_500 / 10_000;
+    let treasury_cut = BOND - reward - burned;
+    assert_eq!(balance(&env, &token, &proposer), BOND + reward);
+    assert_eq!(balance(&env, &token, &challenger), 0);
+    assert_eq!(balance(&env, &token, &this), treasury_cut);
+    assert!(client.get_challengers(&candidate_id).is_empty());
+
+    // `resolve_market` is invoked with the candidate's signed outcome.
+    let resolved = MockMarketClient::new(&env, &market_contract)
+        .get_last_resolved()
+        .expect("arbitrate_uphold_proposer must resolve the market");
+    assert_eq!(resolved.outcome, true);
+    assert!(!resolved.is_v2);
+
+    // Replay is rejected and moves no further funds.
+    assert_eq!(
+        client.try_arbitrate_uphold_proposer(&admin, &candidate_id),
+        Err(Ok(ContractError::NotArbitrable))
+    );
+    assert_eq!(balance(&env, &token, &proposer), BOND + reward);
 }
 
 /// Bonds below the documented minimums are rejected before any transfer.

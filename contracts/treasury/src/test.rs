@@ -488,6 +488,69 @@ fn remove_market_for_absent_address_is_a_noop() {
     assert!(after.contains(&s.market));
 }
 
+// ── #1398: remove_market documented behavior ────────────────────────────────
+
+#[test]
+fn remove_market_revokes_collect_fee_authorization() {
+    let s = setup();
+    let extra = Address::generate(&s.env);
+
+    s.client.add_market(&s.admin, &extra);
+    assert!(s.client.is_authorized_market(&extra));
+
+    s.client.remove_market(&s.admin, &extra);
+
+    assert!(!s.client.is_authorized_market(&extra));
+    assert!(!s.client.list_markets().contains(&extra));
+    // The market registered at `initialize` is untouched.
+    assert!(s.client.is_authorized_market(&s.market));
+
+    let err = s
+        .client
+        .try_collect_fee(&extra, &s.token, &1u32, &1_000i128)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, TreasuryError::CallerNotMarket);
+}
+
+#[test]
+fn remove_market_unknown_market_preserves_registry() {
+    let s = setup();
+    let extra = Address::generate(&s.env);
+    let absent = Address::generate(&s.env);
+
+    s.client.add_market(&s.admin, &extra);
+    let before = s.client.list_markets();
+
+    s.client.remove_market(&s.admin, &absent);
+
+    let after = s.client.list_markets();
+    assert_eq!(before, after);
+    assert!(after.contains(&s.market));
+    assert!(after.contains(&extra));
+    assert!(!after.contains(&absent));
+}
+
+#[test]
+fn remove_market_rejects_non_admin_and_preserves_registry() {
+    let s = setup();
+    let attacker = Address::generate(&s.env);
+    let extra = Address::generate(&s.env);
+
+    s.client.add_market(&s.admin, &extra);
+    let before = s.client.list_markets();
+
+    let err = s
+        .client
+        .try_remove_market(&attacker, &extra)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, TreasuryError::Unauthorized);
+
+    assert_eq!(s.client.list_markets(), before);
+    assert!(s.client.is_authorized_market(&extra));
+}
+
 // ── #1020: TotalCollected / CumulativeFees monotonicity ──────────────────────
 
 #[test]
@@ -708,4 +771,77 @@ fn pause_blocks_collect_fee_and_withdraw_fees() {
     s.client.unpause(&s.admin);
     s.client.collect_fee(&s.market, &s.token, &1u32, &500i128);
     assert_eq!(s.client.token_balance(&s.token), funded + 500i128);
+}
+
+// ── Issue #1395: withdraw_fees documented behavior ───────────────────────────
+
+/// `withdraw_fees` moves accumulated fees out of the treasury to the
+/// recipient address, decrementing the custodied balance by exactly the
+/// withdrawn amount, and rejects a non-admin caller with `Unauthorized`.
+#[test]
+fn withdraw_fees_transfers_accumulated_fees_to_recipient() {
+    let s = setup();
+    let funded = 5_000i128;
+    let amount = 2_000i128;
+    fund_treasury_via_fee(&s, funded);
+
+    let recipient = Address::generate(&s.env);
+    assert_eq!(balance(&s.env, &s.token, &recipient), 0);
+
+    s.client
+        .withdraw_fees(&s.admin, &s.token, &recipient, &amount);
+
+    // The recipient receives the withdrawn fees and the treasury's custodied
+    // balance drops by the same amount.
+    assert_eq!(balance(&s.env, &s.token, &recipient), amount);
+    assert_eq!(s.client.token_balance(&s.token), funded - amount);
+
+    // Failure path named by the docs: only the admin may withdraw.
+    let stranger = Address::generate(&s.env);
+    let err = s
+        .client
+        .try_withdraw_fees(&stranger, &s.token, &recipient, &amount)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, TreasuryError::Unauthorized);
+    assert_eq!(balance(&s.env, &s.token, &recipient), amount);
+    assert_eq!(s.client.token_balance(&s.token), funded - amount);
+}
+
+// ── Issue #1403: list_markets returns every authorized market ────────────────
+
+/// `list_markets` must return every market contract currently authorized to
+/// call `collect_fee` — the market registered at `initialize` plus each one
+/// added via `add_market` — and must drop markets removed via `remove_market`.
+#[test]
+fn list_markets_returns_every_authorized_market() {
+    let s = setup();
+    let second = Address::generate(&s.env);
+    let third = Address::generate(&s.env);
+
+    // The market registered at `initialize` is authorized and listed.
+    let initial = s.client.list_markets();
+    assert_eq!(initial.len(), 1);
+    assert!(initial.contains(&s.market));
+    assert!(s.client.is_authorized_market(&s.market));
+
+    s.client.add_market(&s.admin, &second);
+    s.client.add_market(&s.admin, &third);
+
+    let markets = s.client.list_markets();
+    assert_eq!(markets.len(), 3);
+    for market in [&s.market, &second, &third] {
+        assert!(markets.contains(market));
+        assert!(s.client.is_authorized_market(market));
+    }
+
+    // A removed market is no longer authorized and no longer listed.
+    s.client.remove_market(&s.admin, &second);
+    let after_removal = s.client.list_markets();
+    assert_eq!(after_removal.len(), 2);
+    assert!(!after_removal.contains(&second));
+    assert!(!s.client.is_authorized_market(&second));
+    assert!(after_removal.contains(&s.market));
+    assert!(after_removal.contains(&third));
+}
 }
