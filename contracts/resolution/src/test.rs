@@ -1594,7 +1594,7 @@ fn slash_collateral_rejects_zero_balance() {
 #[test]
 fn slash_collateral_rejects_non_admin() {
     let env = Env::default();
-    let (client, _admin, _market_contract, token) = setup(&env);
+    let (client, admin, _market_contract, token) = setup(&env);
 
     let proposer = Address::generate(&env);
     let stranger = Address::generate(&env);
@@ -1603,12 +1603,20 @@ fn slash_collateral_rejects_non_admin() {
     fund(&env, &token, &proposer, 10_000_000i128);
     client.deposit_collateral(&proposer, &token, &10_000_000i128);
 
-    assert_eq!(
-        client.try_slash_collateral(&stranger, &proposer, &token, &recipient),
-        Err(Ok(ContractError::NotAdmin))
-    );
+    // Non-admin callers are rejected with the documented admin-only error.
+    let err = client
+        .try_slash_collateral(&stranger, &proposer, &token, &recipient)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::NotAdmin);
     // Balance must be unchanged.
     assert_eq!(client.get_proposer_collateral(&proposer), 10_000_000i128);
+
+    // The registered admin may still slash the same collateral.
+    let slashed = client.slash_collateral(&admin, &proposer, &token, &recipient);
+    assert_eq!(slashed, 10_000_000i128);
+    assert_eq!(client.get_proposer_collateral(&proposer), 0i128);
+    assert_eq!(balance(&env, &token, &recipient), 10_000_000i128);
 }
 
 /// `slash_collateral` must emit a `CollateralSlashed` event. We verify the
