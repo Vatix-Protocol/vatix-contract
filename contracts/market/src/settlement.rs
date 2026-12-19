@@ -542,6 +542,19 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_payout_non_negative_ok() {
+        assert_eq!(validate_payout(0), Ok(()));
+        assert_eq!(validate_payout(1), Ok(()));
+        assert_eq!(validate_payout(i128::MAX), Ok(()));
+    }
+
+    #[test]
+    fn test_validate_payout_negative_err() {
+        assert_eq!(validate_payout(-1), Err(ContractError::InvalidQuantity));
+        assert_eq!(validate_payout(i128::MIN), Err(ContractError::InvalidQuantity));
+    }
+
+    #[test]
     fn test_validate_settlement_not_resolved() {
         let env = Env::default();
         let market = create_test_market(&env, MarketStatus::Active, None);
