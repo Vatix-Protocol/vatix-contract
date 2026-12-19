@@ -1585,6 +1585,9 @@ fn slash_collateral_rejects_zero_balance() {
         client.try_slash_collateral(&admin, &proposer, &token, &recipient),
         Err(Ok(ContractError::InsufficientCollateral))
     );
+    // No double-slash: the balance stays zero and nothing reaches the recipient.
+    assert_eq!(client.get_proposer_collateral(&proposer), 0i128);
+    assert_eq!(balance(&env, &token, &recipient), 0i128);
 }
 
 /// Only the registered admin may call `slash_collateral`.
