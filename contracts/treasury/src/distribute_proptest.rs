@@ -314,3 +314,26 @@ fn apply_distribute_checks_order_and_is_fail_closed() {
     assert_eq!(state.invocations, 4);
     assert!(state.processed.contains(&44));
 }
+
+/// Focused regression for the documented `authorize` policy: only Admin and
+/// Treasurer may distribute, and every other role is rejected with
+/// `Unauthorized` before any state is touched.
+#[test]
+fn authorize_policy_is_admin_and_treasurer_only() {
+    assert_eq!(authorize(Role::Admin), Ok(()));
+    assert_eq!(authorize(Role::Treasurer), Ok(()));
+
+    // Failure path: any role other than Admin/Treasurer is denied.
+    assert_eq!(authorize(Role::Public), Err(DistributeError::Unauthorized));
+
+    // Denial happens before any state is touched.
+    let mut state = TreasuryState {
+        distributed_total: 10,
+        invocations: 3,
+        processed: std::vec![42],
+    };
+    let before = state.clone();
+    let result = apply_distribute(&mut state, Role::Public, 42, 100, &[1, 3]);
+    assert_eq!(result, Err(DistributeError::Unauthorized));
+    assert_eq!(state, before);
+}
