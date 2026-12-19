@@ -603,6 +603,51 @@ mod tests {
         );
     }
 
+    /// #1417: `MockPyth::update_count` is documented to count invocations of
+    /// `update_price_feeds`, and an empty proof must never trigger that
+    /// cross-contract call. Pin both halves of that contract directly.
+    #[test]
+    fn pyth_update_count_counts_update_price_feeds_and_ignores_empty_proof() {
+        let env = Env::default();
+        let contract_id = setup_mock_pyth(&env);
+        let mock_client = MockPythClient::new(&env, &contract_id);
+        mock_client.set_price(&1_000);
+
+        let adapter = PythAdapter {
+            contract_id: contract_id.clone(),
+            price_feed_id: BytesN::from_array(&env, &[0u8; 32]),
+            resolution_price: 1_000,
+        };
+
+        // Fresh mock: nothing has been submitted yet.
+        assert_eq!(mock_client.update_count(), 0);
+
+        // Empty proof is rejected before any cross-contract call, so the
+        // counter must stay at zero.
+        assert_eq!(
+            adapter.verify_outcome(&env, 1, true, &Bytes::new(&env)),
+            Err(ContractError::InvalidSignature)
+        );
+        assert_eq!(
+            mock_client.update_count(),
+            0,
+            "empty proof must not trigger update_price_feeds"
+        );
+
+        // Each successful invocation of `update_price_feeds` bumps the count.
+        assert_eq!(
+            adapter.verify_outcome(&env, 1, true, &vaa_bytes(&env)),
+            Ok(())
+        );
+        assert_eq!(mock_client.update_count(), 1);
+
+        assert_eq!(
+            adapter.verify_outcome(&env, 1, true, &vaa_bytes(&env)),
+            Ok(())
+        );
+        assert_eq!(mock_client.update_count(), 2);
+    }
+
     #[test]
     fn pyth_happy_path_calls_update_price_feeds_before_get_price() {
         // #1014: the happy path must submit the VAA (`update_price_feeds`)
