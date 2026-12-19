@@ -1801,4 +1801,72 @@ mod tests {
             Err(ContractError::BatchTooLarge),
         );
     }
+
+    /// #1421: `burn_settled_outcome_tokens` must burn BOTH the YES and NO
+    /// sides of a settled position when an outcome-token contract is wired up,
+    /// and must be a no-op when no outcome-token contract is registered.
+    #[test]
+    fn test_burn_settled_outcome_tokens_burns_both_sides() {
+        use vatix_outcome_token_contract::{OutcomeTokenContract, OutcomeTokenContractClient};
+
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let contract_id = env.register(crate::MarketContract, ());
+        let admin = Address::generate(&env);
+        env.as_contract(&contract_id, || {
+            storage::set_admin(&env, &admin);
+            storage::set_version(&env);
+        });
+
+        let ot_contract_id = env.register(OutcomeTokenContract, ());
+        let ot_client = OutcomeTokenContractClient::new(&env, &ot_contract_id);
+        ot_client.initialize(
+            &admin,
+            &contract_id,
+            &String::from_str(&env, "Vatix Outcome Token"),
+            &String::from_str(&env, "VOT"),
+        );
+
+        let market_id: u32 = 1;
+        let user = Address::generate(&env);
+        let yes_shares: i128 = 100;
+        let no_shares: i128 = 40;
+
+        // Seed both sides of the position's outcome-token balances.
+        env.as_contract(&contract_id, || {
+            ot_client.mint(&market_id, &user, &TokenKind::Yes, &yes_shares);
+            ot_client.mint(&market_id, &user, &TokenKind::No, &no_shares);
+        });
+        assert_eq!(ot_client.balance(&market_id, &user, &TokenKind::Yes), yes_shares);
+        assert_eq!(ot_client.balance(&market_id, &user, &TokenKind::No), no_shares);
+
+        let position = Position {
+            market_id,
+            user: user.clone(),
+            yes_shares,
+            no_shares,
+            locked_collateral: yes_shares + no_shares,
+            total_deposited: yes_shares + no_shares,
+            is_settled: true,
+        };
+
+        // No outcome-token contract wired up yet: the burn is a no-op and the
+        // balances are untouched.
+        env.as_contract(&contract_id, || {
+            burn_settled_outcome_tokens(&env, market_id, &user, &position);
+        });
+        assert_eq!(ot_client.balance(&market_id, &user, &TokenKind::Yes), yes_shares);
+        assert_eq!(ot_client.balance(&market_id, &user, &TokenKind::No), no_shares);
+
+        // Wire up the outcome-token contract: both sides must be burned to zero.
+        env.as_contract(&contract_id, || {
+            storage::set_outcome_token_contract(&env, &ot_contract_id);
+            burn_settled_outcome_tokens(&env, market_id, &user, &position);
+        });
+        assert_eq!(ot_client.balance(&market_id, &user, &TokenKind::Yes), 0);
+        assert_eq!(ot_client.balance(&market_id, &user, &TokenKind::No), 0);
+        assert_eq!(ot_client.total_supply(&market_id, &TokenKind::Yes), 0);
+        assert_eq!(ot_client.total_supply(&market_id, &TokenKind::No), 0);
+    }
 }
