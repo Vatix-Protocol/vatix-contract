@@ -51,4 +51,23 @@ describe("assertAuthorized", () => {
       assertAuthorized("not_a_privileged_entrypoint", "user", "cid-unlisted"),
     ).not.toThrow();
   });
+
+  it("throws a typed ContractCallError with UNAUTHORIZED code on failure", () => {
+    const entrypoint = PRIVILEGED_ENTRYPOINTS[0];
+    const correlationId = "cid-typed-failure";
+
+    let thrown: unknown;
+    try {
+      assertAuthorized(entrypoint, "user", correlationId);
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(thrown).toBeInstanceOf(ContractCallError);
+    const error = thrown as ContractCallError;
+    expect(error.name).toBe("ContractCallError");
+    expect(error.code).toBe(ContractErrorCode.UNAUTHORIZED);
+    expect(error.correlationId).toBe(correlationId);
+    expect(error.message).toContain(entrypoint);
+  });
 });
