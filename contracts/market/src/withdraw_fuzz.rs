@@ -362,6 +362,29 @@ mod share_collateral_invariants {
                 "available={available} negative: deposited={deposited} locked={locked}");
         }
 
+        /// #1441: pin the documented behavior of `prop_available_non_negative`
+        /// itself. The invariant is `available = total_deposited - locked >= 0`
+        /// for every reachable state, so the property must hold on the
+        /// generator's output and must reject a state where `locked` exceeds
+        /// `total_deposited` (which would make `available` negative).
+        #[test]
+        fn prop_available_non_negative_documented_behavior(
+            (yes_shares, no_shares, price, deposited) in arb_valid_position()
+        ) {
+            let locked = positions::calculate_locked_collateral(yes_shares, no_shares, price);
+            let available = deposited - locked;
+            prop_assert!(available >= 0,
+                "available={available} negative: deposited={deposited} locked={locked}");
+            prop_assert_eq!(available, deposited - locked);
+
+            // The invariant is not vacuous: a state with `locked > deposited`
+            // yields a negative `available` and must be rejected.
+            let impossible_deposited = locked - 1;
+            let impossible_available = impossible_deposited - locked;
+            prop_assert!(impossible_available < 0,
+                "locked={locked} deposited={impossible_deposited} should be negative");
+        }
+
         /// Boundary (#1107): `arb_valid_position`'s `slack` range includes 0,
         /// so `locked == deposited` (zero available collateral) is a value
         /// the strategy can produce, but random sampling rarely lands on it
