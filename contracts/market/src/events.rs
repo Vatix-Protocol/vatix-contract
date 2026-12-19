@@ -2090,6 +2090,52 @@ mod tests {
     }
 
     #[test]
+    fn test_emit_fee_calculated_documented_behavior() {
+        let env = Env::default();
+        let contract_id = env.register(MarketContract, ());
+
+        let market_id = 42u32;
+        let user = Address::generate(&env);
+        let fee_amount = 250i128;
+        let available_after_fee = 9_750i128;
+
+        env.as_contract(&contract_id, || {
+            emit_fee_calculated(&env, market_id, &user, fee_amount, available_after_fee);
+        });
+
+        let events = env.events().all();
+        assert_eq!(events.len(), 1);
+
+        let event = events.first().unwrap();
+        let topics = &event.1;
+        assert_eq!(topics.len(), 4);
+
+        let topic0: Symbol = topics.get(0).unwrap().into_val(&env);
+        assert_eq!(topic0, Symbol::new(&env, "fee_calculated"));
+
+        let topic1: u32 = topics.get(1).unwrap().into_val(&env);
+        assert_eq!(topic1, EVENT_VERSION);
+
+        let topic2: u32 = topics.get(2).unwrap().into_val(&env);
+        assert_eq!(topic2, market_id);
+
+        let topic3: Address = topics.get(3).unwrap().into_val(&env);
+        assert_eq!(topic3, user);
+
+        let data: Map<Symbol, Val> = event.2.try_into_val(&env).unwrap();
+        let fee_val: i128 = data
+            .get(Symbol::new(&env, "fee_amount"))
+            .unwrap()
+            .into_val(&env);
+        let available_val: i128 = data
+            .get(Symbol::new(&env, "available_after_fee"))
+            .unwrap()
+            .into_val(&env);
+        assert_eq!(fee_val, fee_amount);
+        assert_eq!(available_val, available_after_fee);
+    }
+
+    #[test]
     fn test_emit_fee_calculated() {
         let env = Env::default();
         let contract_id = env.register(MarketContract, ());
