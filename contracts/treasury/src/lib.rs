@@ -871,6 +871,56 @@ mod add_market_behavior_tests {
     }
 }
 
+/// #1396: `transfer_admin` documented behavior — immediate admin transfer with
+/// no timelock, and admin-only access.
+#[cfg(test)]
+mod transfer_admin_behavior_tests {
+    use super::*;
+    use soroban_sdk::testutils::Address as _;
+
+    fn setup() -> (Env, TreasuryContractClient<'static>, Address, Address) {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let market = Address::generate(&env);
+        let treasury_id = env.register(TreasuryContract, ());
+        let client: TreasuryContractClient<'static> =
+            unsafe { core::mem::transmute(TreasuryContractClient::new(&env, &treasury_id)) };
+        client.initialize(&admin, &market);
+        (env, client, admin, market)
+    }
+
+    /// `transfer_admin` transfers admin immediately to `new_admin` with no
+    /// timelock: the new admin is effective on the very next call.
+    #[test]
+    fn transfer_admin_is_immediate() {
+        let (env, client, admin, _market) = setup();
+        let new_admin = Address::generate(&env);
+
+        assert_eq!(client.admin(), Ok(admin.clone()));
+        client.transfer_admin(&admin, &new_admin);
+        assert_eq!(client.admin(), Ok(new_admin.clone()));
+
+        // No timelock: the new admin can immediately exercise admin-only powers.
+        let new_market = Address::generate(&env);
+        client.add_market(&new_admin, &new_market);
+        assert!(client.is_authorized_market(&new_market));
+    }
+
+    /// Only the current admin may transfer admin; any other caller is rejected
+    /// with `Unauthorized` and the admin is left unchanged.
+    #[test]
+    fn transfer_admin_rejects_non_admin() {
+        let (env, client, admin, _market) = setup();
+        let attacker = Address::generate(&env);
+        let new_admin = Address::generate(&env);
+
+        let result = client.try_transfer_admin(&attacker, &new_admin);
+        assert_eq!(result, Err(Ok(TreasuryError::Unauthorized)));
+        assert_eq!(client.admin(), Ok(admin));
+    }
+}
+
 /// Guard: reject operations that are not permitted under the current emergency
 /// mode (Issue #662).
 ///
