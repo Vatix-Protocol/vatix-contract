@@ -314,3 +314,67 @@ fn apply_distribute_checks_order_and_is_fail_closed() {
     assert_eq!(state.invocations, 4);
     assert!(state.processed.contains(&44));
 }
+
+/// Focused regression for the documented `authorize` policy: only Admin and
+/// Treasurer may distribute, and every other role is rejected with
+/// `Unauthorized` before any state is touched.
+#[test]
+fn authorize_policy_is_admin_and_treasurer_only() {
+    assert_eq!(authorize(Role::Admin), Ok(()));
+    assert_eq!(authorize(Role::Treasurer), Ok(()));
+
+    // Failure path: any role other than Admin/Treasurer is denied.
+    assert_eq!(authorize(Role::Public), Err(DistributeError::Unauthorized));
+
+    // Denial happens before any state is touched.
+    let mut state = TreasuryState {
+        distributed_total: 10,
+        invocations: 3,
+        processed: std::vec![42],
+    };
+    let before = state.clone();
+    let result = apply_distribute(&mut state, Role::Public, 42, 100, &[1, 3]);
+    assert_eq!(result, Err(DistributeError::Unauthorized));
+    assert_eq!(state, before);
+}
+
+/// Focused regression for the documented `apply_distribute` behavior:
+/// authz is enforced first (deny-by-default), then replay protection, then
+/// the distribution math, and every error path leaves state untouched.
+#[test]
+fn apply_distribute_enforces_authz_then_replay_then_math() {
+    let mut state = TreasuryState {
+        distributed_total: 10,
+        invocations: 3,
+        processed: std::vec![42],
+    };
+    let before = state.clone();
+
+    // 1. Authz first: an unauthorized caller is denied even when the request
+    //    is also a replay and carries malformed distribution inputs.
+    let result = apply_distribute(&mut state, Role::Public, 42, -1, &[]);
+    assert_eq!(result, Err(DistributeError::Unauthorized));
+    assert_eq!(state, before);
+
+    // 2. Replay protection next: an authorized caller replaying a processed
+    //    request id is rejected before the math is evaluated.
+    let result = apply_distribute(&mut state, Role::Treasurer, 42, -1, &[]);
+    assert_eq!(result, Err(DistributeError::Replay));
+    assert_eq!(state, before);
+
+    // 3. Distribution math last: malformed inputs fail without mutating state.
+    let result = apply_distribute(&mut state, Role::Treasurer, 43, -1, &[1]);
+    assert_eq!(result, Err(DistributeError::ArithmeticOverflow));
+    assert_eq!(state, before);
+    let result = apply_distribute(&mut state, Role::Treasurer, 43, 100, &[]);
+    assert_eq!(result, Err(DistributeError::InvalidWeights));
+    assert_eq!(state, before);
+
+    // Only a fully valid request commits state changes.
+    let distribution = apply_distribute(&mut state, Role::Admin, 44, 100, &[1, 3])
+        .expect("valid distribute request must succeed");
+    assert_eq!(distribution.total, 100);
+    assert_eq!(state.distributed_total, 110);
+    assert_eq!(state.invocations, 4);
+    assert!(state.processed.contains(&44));
+}
