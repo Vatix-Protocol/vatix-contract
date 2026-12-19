@@ -347,6 +347,77 @@ fn distribute_fees_succeeds_with_shares_summing_to_10000() {
     assert_eq!(s.client.token_balance(&s.token), 0);
 }
 
+// ── Issue #1401: distribute_fees documented behavior ────────────────────────
+
+/// `distribute_fees` is admin-only: a non-admin caller is rejected with
+/// `Unauthorized` and no tokens move.
+#[test]
+fn distribute_fees_rejects_non_admin() {
+    let s = setup();
+    let a = Address::generate(&s.env);
+    let b = Address::generate(&s.env);
+    let stakeholders: Vec<(Address, u32)> =
+        soroban_sdk::vec![&s.env, (a.clone(), 4_000u32), (b.clone(), 6_000u32)];
+
+    s.client.propose_stakeholders(&s.admin, &stakeholders);
+    s.env.ledger().with_mut(|l| {
+        l.timestamp += ADDRESS_TIMELOCK_SECONDS + 1;
+    });
+    s.client.execute_stakeholders();
+
+    fund_treasury_via_fee(&s, 1_000_000i128);
+
+    let attacker = Address::generate(&s.env);
+    let err = s
+        .client
+        .try_distribute_fees(&attacker, &s.token)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, TreasuryError::Unauthorized);
+
+    let token_client = TokenClient::new(&s.env, &s.token);
+    assert_eq!(token_client.balance(&a), 0i128);
+    assert_eq!(token_client.balance(&b), 0i128);
+    assert_eq!(s.client.token_balance(&s.token), 1_000_000i128);
+}
+
+/// Each stakeholder receives `floor(balance * share_bps / 10_000)` and the
+/// integer-division dust remainder stays in the treasury balance, rolling
+/// into the next distribution.
+#[test]
+fn distribute_fees_floors_shares_and_keeps_dust_in_treasury() {
+    let s = setup();
+    let a = Address::generate(&s.env);
+    let b = Address::generate(&s.env);
+    let c = Address::generate(&s.env);
+    // 3_333 + 3_333 + 3_334 = 10_000 bps.
+    let stakeholders: Vec<(Address, u32)> = soroban_sdk::vec![
+        &s.env,
+        (a.clone(), 3_333u32),
+        (b.clone(), 3_333u32),
+        (c.clone(), 3_334u32),
+    ];
+
+    s.client.propose_stakeholders(&s.admin, &stakeholders);
+    s.env.ledger().with_mut(|l| {
+        l.timestamp += ADDRESS_TIMELOCK_SECONDS + 1;
+    });
+    s.client.execute_stakeholders();
+
+    // 1_000 stroops: floor(1_000 * 3_333 / 10_000) = 333, floor(1_000 * 3_334
+    // / 10_000) = 333 -> 999 distributed, 1 stroop of dust remains.
+    fund_treasury_via_fee(&s, 1_000i128);
+    s.client.distribute_fees(&s.admin, &s.token);
+
+    let token_client = TokenClient::new(&s.env, &s.token);
+    assert_eq!(token_client.balance(&a), 333i128);
+    assert_eq!(token_client.balance(&b), 333i128);
+    assert_eq!(token_client.balance(&c), 333i128);
+    // Dust remainder stays in the treasury balance for the next distribution.
+    assert_eq!(s.client.token_balance(&s.token), 1i128);
+    assert_eq!(token_client.balance(&s.treasury_id), 1i128);
+}
+
 // ── #1021: add_market / remove_market idempotency + admin-only guard ────────
 
 #[test]
