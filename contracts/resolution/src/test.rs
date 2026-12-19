@@ -2911,6 +2911,46 @@ fn void_market_emits_bond_refunded_for_challenger() {
     assert_eq!(balance(&env, &token, &challenger), before + BOND);
 }
 
+/// Issue #1414: `void_market` is admin-only, timelocked, and — once the
+/// arbitration timelock has elapsed — slashes the proposer's bond (rewarding
+/// the disputing challenger per the documented split), refunds the
+/// challenger's own bond in full, and moves the market to `Canceled`.
+#[test]
+fn void_market_is_admin_only_and_slashes_proposer_bond() {
+    let env = Env::default();
+    let (client, admin, market_contract, token) = setup(&env);
+    let (candidate_id, proposer, challenger) =
+        setup_challenged_candidate_past_timelock(&env, &client, &token, 43u32, true);
+
+    // Admin-only: a non-admin caller is rejected and nothing is settled.
+    let rando = Address::generate(&env);
+    assert_eq!(
+        client.try_void_market(&rando, &candidate_id),
+        Err(Ok(ContractError::NotAdmin))
+    );
+    assert_eq!(
+        client.get_candidate(&candidate_id).unwrap().status,
+        crate::types::CandidateStatus::Challenged
+    );
+
+    let challenger_before = balance(&env, &token, &challenger);
+    let voided = client.void_market(&admin, &candidate_id);
+    assert_eq!(voided.status, crate::types::CandidateStatus::Voided);
+
+    // Proposer's bond is slashed: REWARD_BPS (50%) to the challenger, the
+    // rest burned/treasury — never returned to the proposer.
+    let reward = BOND * 5_000 / 10_000;
+    assert_eq!(balance(&env, &token, &proposer), 0i128);
+    // Challenger gets their own bond refunded in full plus the reward share.
+    assert_eq!(balance(&env, &token, &challenger), challenger_before + BOND + reward);
+
+    // The market contract's `void_market` was invoked, moving it to Canceled.
+    assert_eq!(
+        MockMarketClient::new(&env, &market_contract).get_market_status(&43u32),
+        MarketStatus::Canceled
+    );
+}
+
 /// `BondRefunded` supports a zero `amount` payload (e.g. a recorded
 /// challenger whose bond was already zero) -- exercised directly since the
 /// production `void_market` path only calls `emit_bond_refunded` for
