@@ -12,6 +12,8 @@ import {
   ContractCallError,
   ContractErrorCode,
   PRIVILEGED_ENTRYPOINTS,
+  newCorrelationId,
+  recordMoneyPathCall,
 } from "./index";
 
 function expectDenied(
@@ -69,5 +71,52 @@ describe("assertAuthorized", () => {
     expect(error.code).toBe(ContractErrorCode.UNAUTHORIZED);
     expect(error.correlationId).toBe(correlationId);
     expect(error.message).toContain(entrypoint);
+  });
+});
+
+describe("newCorrelationId", () => {
+  it("generates a non-empty, unique correlation id per call", () => {
+    const ids = Array.from({ length: 50 }, () => newCorrelationId());
+    for (const id of ids) {
+      expect(typeof id).toBe("string");
+      expect(id.length).toBeGreaterThan(0);
+    }
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+
+  it("falls back to a cid- prefixed id when crypto.randomUUID is unavailable", () => {
+    const original = globalThis.crypto;
+    vi.stubGlobal("crypto", undefined);
+    try {
+      const id = newCorrelationId();
+      expect(id.startsWith("cid-")).toBe(true);
+      expect(id.length).toBeGreaterThan("cid-".length);
+    } finally {
+      vi.stubGlobal("crypto", original);
+    }
+  });
+
+  it("passes the correlation id through to assertAuthorized failures", () => {
+    const correlationId = newCorrelationId();
+    expectDenied(PRIVILEGED_ENTRYPOINTS[0], "user", correlationId);
+  });
+
+  it("passes the correlation id through to recordMoneyPathCall logs", () => {
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const correlationId = newCorrelationId();
+    recordMoneyPathCall({
+      entrypoint: "deposit_collateral",
+      contractId: "C_TEST_CONTRACT",
+      correlationId,
+      outcome: "success",
+    });
+    expect(info).toHaveBeenCalledTimes(1);
+    const payload = info.mock.calls[0]?.[1] as { correlationId?: string };
+    expect(payload.correlationId).toBe(correlationId);
+    info.mockRestore();
+  });
+
+  it("distinct calls yield distinct ids so replayed requests can be deduplicated", () => {
+    expect(newCorrelationId()).not.toBe(newCorrelationId());
   });
 });
