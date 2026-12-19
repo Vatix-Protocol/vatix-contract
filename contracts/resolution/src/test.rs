@@ -785,20 +785,28 @@ fn shrinking_default_does_not_move_existing_candidate_deadline() {
         &proposed_window,
         &BOND,
     );
-    let deadline_before = client
-        .get_candidate(&candidate_id)
-        .unwrap()
-        .challenge_deadline;
+    let candidate_before = client.get_candidate(&candidate_id).unwrap();
+    let deadline_before = candidate_before.challenge_deadline;
+    // The deadline is pinned to the caller-supplied window at proposal time.
+    assert_eq!(
+        deadline_before,
+        candidate_before.proposed_at + proposed_window
+    );
 
     // Shrink the default to its minimum -- if this had any binding effect on
     // live candidates, the deadline read below would move.
     client.set_default_challenge_window(&admin, &60);
+    assert_eq!(client.get_default_challenge_window(), 60);
 
     let deadline_after = client
         .get_candidate(&candidate_id)
         .unwrap()
         .challenge_deadline;
     assert_eq!(deadline_before, deadline_after);
+    assert_eq!(
+        deadline_after,
+        candidate_before.proposed_at + proposed_window
+    );
 }
 
 /// Regression for #723, other half: shrinking the default must not clamp or
