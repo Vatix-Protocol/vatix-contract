@@ -1000,6 +1000,77 @@ mod tests {
         assert_eq!(result, Err(ContractError::InvalidSignature));
     }
 
+    /// Focused coverage of `verify_oracle_signature_v2`'s documented behavior:
+    /// zero pubkey rejected, expiry rejected, valid Ed25519 signature accepted.
+    #[test]
+    fn test_verify_oracle_signature_v2_documented_behavior() {
+        let env = Env::default();
+        env.ledger().set_timestamp(100);
+
+        let passphrase_hash = BytesN::from_array(&env, &[7u8; 32]);
+        let market_id = 42u32;
+        let outcome = true;
+        let valid_until = 1000u64;
+        let epoch = 3u32;
+
+        let (pubkey, signature) = generate_keypair_and_sign_v2(
+            &env,
+            &passphrase_hash,
+            market_id,
+            outcome,
+            valid_until,
+            epoch,
+        );
+
+        // Zero pubkey is rejected as unauthorized.
+        let zero_pubkey = BytesN::from_array(&env, &[0u8; 32]);
+        assert_eq!(
+            verify_oracle_signature_v2(
+                &env,
+                &passphrase_hash,
+                market_id,
+                outcome,
+                valid_until,
+                epoch,
+                &signature,
+                &zero_pubkey,
+            ),
+            Err(ContractError::UnauthorizedOracle)
+        );
+
+        // Expired signature (ledger timestamp past valid_until) is rejected.
+        env.ledger().set_timestamp(valid_until + 1);
+        assert_eq!(
+            verify_oracle_signature_v2(
+                &env,
+                &passphrase_hash,
+                market_id,
+                outcome,
+                valid_until,
+                epoch,
+                &signature,
+                &pubkey,
+            ),
+            Err(ContractError::InvalidSignature)
+        );
+
+        // Valid, unexpired Ed25519 signature is accepted.
+        env.ledger().set_timestamp(valid_until);
+        assert_eq!(
+            verify_oracle_signature_v2(
+                &env,
+                &passphrase_hash,
+                market_id,
+                outcome,
+                valid_until,
+                epoch,
+                &signature,
+                &pubkey,
+            ),
+            Ok(())
+        );
+    }
+
     /// Export a deterministic test vector so the backend signer can validate
     /// its keccak256 + Ed25519 implementation against the on-chain format.
     ///
