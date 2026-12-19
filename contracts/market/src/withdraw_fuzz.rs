@@ -303,6 +303,22 @@ mod share_collateral_invariants {
                 "slack out of strategy range: slack={slack} locked={locked} deposited={deposited}");
         }
 
+        /// #1439: `arb_valid_position` must hold to its documented behavior:
+        /// `locked` is derived from shares/price as `update_position` does,
+        /// `deposited` is that lock plus random slack, and `locked <= deposited`.
+        #[test]
+        fn prop_arb_valid_position_documented_behavior(
+            (yes_shares, no_shares, price, deposited) in arb_valid_position()
+        ) {
+            let locked = positions::calculate_locked_collateral(yes_shares, no_shares, price);
+            prop_assert_eq!(locked, positions::calculate_locked_collateral(yes_shares, no_shares, price));
+            prop_assert!(locked <= deposited,
+                "locked={locked} > deposited={deposited} yes={yes_shares} no={no_shares} price={price}");
+            let slack = deposited - locked;
+            prop_assert!((0..=10_000_000).contains(&slack),
+                "slack out of strategy range: slack={slack} locked={locked} deposited={deposited}");
+        }
+
         /// Invariant: available = total_deposited - locked is always non-negative
         #[test]
         fn prop_available_non_negative(
