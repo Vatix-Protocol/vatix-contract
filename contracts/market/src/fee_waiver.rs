@@ -530,6 +530,39 @@ mod tests {
         assert!(!is_waiver);
     }
 
+    /// #1437: `remove_fee_waiver` is admin-only — a non-admin caller is
+    /// rejected with `ContractError::NotAdmin` and the list is untouched.
+    #[test]
+    fn remove_fee_waiver_rejects_non_admin() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (contract_id, admin) = setup(&env);
+
+        let waiver = Address::generate(&env);
+        env.as_contract(&contract_id, || {
+            add_fee_waiver(&env, &admin, &waiver).expect("setup add should succeed");
+        });
+        assert_eq!(env.events().all().len(), 1, "setup add must emit one event");
+
+        let intruder = Address::generate(&env);
+        let result = env.as_contract(&contract_id, || {
+            remove_fee_waiver(&env, &intruder, &waiver)
+        });
+        assert_eq!(
+            result,
+            Err(ContractError::NotAdmin),
+            "non-admin caller must be rejected with NotAdmin"
+        );
+
+        // The rejected call must not remove the entry or emit an event.
+        assert_eq!(
+            env.events().all().len(),
+            0,
+            "rejected remove must emit no event"
+        );
+        let is_waiver = env.as_contract(&contract_id, || has_fee_waiver(&env, &waiver));
+        assert!(is_waiver, "rejected remove must leave the waiver in place");
+    }
 }
 
 #[cfg(test)]
