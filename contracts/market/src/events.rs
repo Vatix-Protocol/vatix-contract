@@ -2183,4 +2183,46 @@ mod tests {
         assert_eq!(new_val, new_key);
         assert_eq!(updated_val, updated_at);
     }
+
+    /// #1365: `emit_market_closed_to_deposits` must publish a
+    /// `MarketClosedToDeposits` event indexed by `market_id` as a topic.
+    #[test]
+    fn test_emit_market_closed_to_deposits_indexed_by_market_id() {
+        let env = Env::default();
+        let contract_id = env.register(MarketContract, ());
+
+        let market_id = 99u32;
+        let admin = Address::generate(&env);
+        let closed_at = 1_700_000_456u64;
+
+        env.as_contract(&contract_id, || {
+            emit_market_closed_to_deposits(&env, market_id, &admin, closed_at);
+        });
+
+        let events = env.events().all();
+        assert_eq!(events.len(), 1);
+
+        let event = events.first().unwrap();
+        let topics = &event.1;
+        assert_eq!(topics.len(), 3);
+
+        let topic0: Symbol = topics.get(0).unwrap().into_val(&env);
+        assert_eq!(topic0, Symbol::new(&env, "market_closed_to_deposits"));
+
+        let topic1: u32 = topics.get(1).unwrap().into_val(&env);
+        assert_eq!(topic1, EVENT_VERSION);
+
+        // `market_id` is a topic, so indexers can filter on it.
+        let topic2: u32 = topics.get(2).unwrap().into_val(&env);
+        assert_eq!(topic2, market_id);
+
+        let data: Map<Symbol, Val> = event.2.try_into_val(&env).unwrap();
+        let admin_val: Address = data.get(Symbol::new(&env, "admin")).unwrap().into_val(&env);
+        let closed_at_val: u64 = data
+            .get(Symbol::new(&env, "closed_at"))
+            .unwrap()
+            .into_val(&env);
+        assert_eq!(admin_val, admin);
+        assert_eq!(closed_at_val, closed_at);
+    }
 }
