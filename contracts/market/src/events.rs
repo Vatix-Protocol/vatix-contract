@@ -1562,6 +1562,10 @@ mod tests {
         assert_eq!(topic2, market_id);
 
         let data: Map<Symbol, Val> = event.2.try_into_val(&env).unwrap();
+        let oracle_pubkey_val: BytesN<32> = data
+            .get(Symbol::new(&env, "oracle_pubkey"))
+            .unwrap()
+            .into_val(&env);
         let resolver_val: Address = data
             .get(Symbol::new(&env, "resolver"))
             .unwrap()
@@ -1574,6 +1578,7 @@ mod tests {
             .get(Symbol::new(&env, "resolved_at"))
             .unwrap()
             .into_val(&env);
+        assert_eq!(oracle_pubkey_val, oracle_pubkey);
         assert_eq!(resolver_val, resolver);
         assert_eq!(outcome_val, outcome);
         assert_eq!(resolved_at_val, resolved_at);
