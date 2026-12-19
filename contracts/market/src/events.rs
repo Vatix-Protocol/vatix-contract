@@ -1562,6 +1562,10 @@ mod tests {
         assert_eq!(topic2, market_id);
 
         let data: Map<Symbol, Val> = event.2.try_into_val(&env).unwrap();
+        let oracle_pubkey_val: BytesN<32> = data
+            .get(Symbol::new(&env, "oracle_pubkey"))
+            .unwrap()
+            .into_val(&env);
         let resolver_val: Address = data
             .get(Symbol::new(&env, "resolver"))
             .unwrap()
@@ -1574,9 +1578,36 @@ mod tests {
             .get(Symbol::new(&env, "resolved_at"))
             .unwrap()
             .into_val(&env);
+        assert_eq!(oracle_pubkey_val, oracle_pubkey);
         assert_eq!(resolver_val, resolver);
         assert_eq!(outcome_val, outcome);
         assert_eq!(resolved_at_val, resolved_at);
+    }
+
+    #[test]
+    fn test_emit_oracle_adapters_enabled() {
+        let env = Env::default();
+        let contract_id = env.register(MarketContract, ());
+
+        env.as_contract(&contract_id, || {
+            emit_oracle_adapters_enabled(&env);
+        });
+
+        let events = env.events().all();
+        assert_eq!(events.len(), 1);
+
+        let event = events.first().unwrap();
+        let topics = &event.1;
+
+        let topic0: Symbol = topics.get(0).unwrap().into_val(&env);
+        assert_eq!(topic0, Symbol::new(&env, "oracle_adapters_enabled_event"));
+
+        let data: Map<Symbol, Val> = event.2.try_into_val(&env).unwrap();
+        let enabled_at_val: u64 = data
+            .get(Symbol::new(&env, "enabled_at"))
+            .unwrap()
+            .into_val(&env);
+        assert_eq!(enabled_at_val, env.ledger().timestamp());
     }
 
     #[test]
@@ -1606,6 +1637,49 @@ mod tests {
 
         let topic2: u32 = topics.get(2).unwrap().into_val(&env);
         assert_eq!(topic2, market_id);
+
+        let data: Map<Symbol, Val> = event.2.try_into_val(&env).unwrap();
+        let canceler_val: Address = data
+            .get(Symbol::new(&env, "canceler"))
+            .unwrap()
+            .into_val(&env);
+        let canceled_at_val: u64 = data
+            .get(Symbol::new(&env, "canceled_at"))
+            .unwrap()
+            .into_val(&env);
+        assert_eq!(canceler_val, canceler);
+        assert_eq!(canceled_at_val, canceled_at);
+    }
+
+    /// #1430: `emit_market_canceled` must publish a `MarketCanceled` event with
+    /// `market_id` as a topic and `canceler` / `canceled_at` in the data map.
+    #[test]
+    fn test_emit_market_canceled_documented_behavior() {
+        let env = Env::default();
+        let contract_id = env.register(MarketContract, ());
+
+        let market_id = 42u32;
+        let canceler = Address::generate(&env);
+        let canceled_at = 1_700_000_123u64;
+
+        env.as_contract(&contract_id, || {
+            emit_market_canceled(&env, market_id, &canceler, canceled_at);
+        });
+
+        let events = env.events().all();
+        assert_eq!(events.len(), 1, "exactly one event published");
+
+        let event = events.first().unwrap();
+        let topics = &event.1;
+
+        let topic0: Symbol = topics.get(0).unwrap().into_val(&env);
+        assert_eq!(topic0, Symbol::new(&env, "market_canceled"));
+
+        let topic1: u32 = topics.get(1).unwrap().into_val(&env);
+        assert_eq!(topic1, EVENT_VERSION);
+
+        let topic2: u32 = topics.get(2).unwrap().into_val(&env);
+        assert_eq!(topic2, market_id, "market_id is a topic");
 
         let data: Map<Symbol, Val> = event.2.try_into_val(&env).unwrap();
         let canceler_val: Address = data
@@ -1662,6 +1736,47 @@ mod tests {
     }
 
     #[test]
+    fn test_emit_market_reopened() {
+        let env = Env::default();
+        let contract_id = env.register(MarketContract, ());
+
+        let market_id = 7u32;
+        let admin = Address::generate(&env);
+        let reopened_at = 1_700_000_000u64;
+
+        env.as_contract(&contract_id, || {
+            emit_market_reopened(&env, market_id, &admin, reopened_at);
+        });
+
+        let events = env.events().all();
+        assert_eq!(events.len(), 1);
+
+        let event = events.first().unwrap();
+        let topics = &event.1;
+
+        let topic0: Symbol = topics.get(0).unwrap().into_val(&env);
+        assert_eq!(topic0, Symbol::new(&env, "market_reopened"));
+
+        let topic1: u32 = topics.get(1).unwrap().into_val(&env);
+        assert_eq!(topic1, EVENT_VERSION);
+
+        let topic2: u32 = topics.get(2).unwrap().into_val(&env);
+        assert_eq!(topic2, market_id);
+
+        let data: Map<Symbol, Val> = event.2.try_into_val(&env).unwrap();
+        let admin_val: Address = data
+            .get(Symbol::new(&env, "admin"))
+            .unwrap()
+            .into_val(&env);
+        let reopened_at_val: u64 = data
+            .get(Symbol::new(&env, "reopened_at"))
+            .unwrap()
+            .into_val(&env);
+        assert_eq!(admin_val, admin);
+        assert_eq!(reopened_at_val, reopened_at);
+    }
+
+    #[test]
     fn test_emit_market_voided_is_distinct_from_market_canceled() {
         let env = Env::default();
         let contract_id = env.register(MarketContract, ());
@@ -1686,6 +1801,52 @@ mod tests {
         assert_eq!(void_topic, Symbol::new(&env, "market_voided"));
         assert_eq!(cancel_topic, Symbol::new(&env2, "market_canceled"));
         assert_ne!(void_topic.to_string(), cancel_topic.to_string());
+    }
+
+    #[test]
+    fn test_emit_collateral_withdrawn() {
+        let env = Env::default();
+        let contract_id = env.register(MarketContract, ());
+
+        let user = Address::generate(&env);
+        let market_id = 3u32;
+        let amount = 2_000_000i128;
+        let new_total = 3_000_000i128;
+
+        env.as_contract(&contract_id, || {
+            emit_collateral_withdrawn(&env, &user, market_id, amount, new_total);
+        });
+
+        let events = env.events().all();
+        assert_eq!(events.len(), 1);
+
+        let event = events.first().unwrap();
+        let topics = &event.1;
+        assert_eq!(topics.len(), 4);
+
+        let topic0: Symbol = topics.get(0).unwrap().into_val(&env);
+        assert_eq!(topic0, Symbol::new(&env, "collateral_withdrawn"));
+
+        let topic1: u32 = topics.get(1).unwrap().into_val(&env);
+        assert_eq!(topic1, EVENT_VERSION);
+
+        let topic2: Address = topics.get(2).unwrap().into_val(&env);
+        assert_eq!(topic2, user);
+
+        let topic3: u32 = topics.get(3).unwrap().into_val(&env);
+        assert_eq!(topic3, market_id);
+
+        let data: Map<Symbol, Val> = event.2.try_into_val(&env).unwrap();
+        let amount_val: i128 = data
+            .get(Symbol::new(&env, "amount"))
+            .unwrap()
+            .into_val(&env);
+        let new_total_val: i128 = data
+            .get(Symbol::new(&env, "new_total"))
+            .unwrap()
+            .into_val(&env);
+        assert_eq!(amount_val, amount);
+        assert_eq!(new_total_val, new_total);
     }
 
     #[test]
@@ -1838,6 +1999,51 @@ mod tests {
     }
 
     #[test]
+    fn test_emit_collateral_deposited_documented_behavior() {
+        let env = Env::default();
+        let contract_id = env.register(MarketContract, ());
+
+        let market_id = 7u32;
+        let user = Address::generate(&env);
+        let amount = 5_000_000i128;
+        let new_total = 12_500_000i128;
+
+        env.as_contract(&contract_id, || {
+            emit_collateral_deposited(&env, &user, market_id, amount, new_total);
+        });
+
+        let events = env.events().all();
+        assert_eq!(events.len(), 1);
+
+        let event = events.first().unwrap();
+        let topics = &event.1;
+
+        let topic0: Symbol = topics.get(0).unwrap().into_val(&env);
+        assert_eq!(topic0, Symbol::new(&env, "collateral_deposited"));
+
+        let topic1: u32 = topics.get(1).unwrap().into_val(&env);
+        assert_eq!(topic1, EVENT_VERSION);
+
+        let topic2: Address = topics.get(2).unwrap().into_val(&env);
+        assert_eq!(topic2, user);
+
+        let topic3: u32 = topics.get(3).unwrap().into_val(&env);
+        assert_eq!(topic3, market_id);
+
+        let data: Map<Symbol, Val> = event.2.try_into_val(&env).unwrap();
+        let amount_val: i128 = data
+            .get(Symbol::new(&env, "amount"))
+            .unwrap()
+            .into_val(&env);
+        let new_total_val: i128 = data
+            .get(Symbol::new(&env, "new_total"))
+            .unwrap()
+            .into_val(&env);
+        assert_eq!(amount_val, amount);
+        assert_eq!(new_total_val, new_total);
+    }
+
+    #[test]
     fn test_emit_validation_failed() {
         let env = Env::default();
         let contract_id = env.register(MarketContract, ());
@@ -1918,16 +2124,17 @@ mod tests {
     }
 
     #[test]
-    fn test_emit_withdraw_edge_case_publishes_documented_event() {
+    fn test_emit_large_withdraw() {
         let env = Env::default();
         let contract_id = env.register(MarketContract, ());
 
-        let market_id = 42u32;
+        let market_id = 1u32;
         let user = Address::generate(&env);
-        let amount = 250_000i128;
+        let amount = 1_000_000i128;
+        let timestamp = 1234567890u64;
 
         env.as_contract(&contract_id, || {
-            emit_withdraw_edge_case(&env, &user, market_id, amount);
+            emit_large_withdraw(&env, &user, market_id, amount, timestamp);
         });
 
         let events = env.events().all();
@@ -1937,7 +2144,7 @@ mod tests {
         let topics = &event.1;
 
         let topic0: Symbol = topics.get(0).unwrap().into_val(&env);
-        assert_eq!(topic0, Symbol::new(&env, "withdraw_edge_case"));
+        assert_eq!(topic0, Symbol::new(&env, "large_withdraw"));
 
         let topic1: u32 = topics.get(1).unwrap().into_val(&env);
         assert_eq!(topic1, EVENT_VERSION);
@@ -1953,7 +2160,12 @@ mod tests {
             .get(Symbol::new(&env, "amount"))
             .unwrap()
             .into_val(&env);
+        let timestamp_val: u64 = data
+            .get(Symbol::new(&env, "timestamp"))
+            .unwrap()
+            .into_val(&env);
         assert_eq!(amount_val, amount);
+        assert_eq!(timestamp_val, timestamp);
     }
 
     #[test]
@@ -2247,6 +2459,51 @@ mod tests {
 
         let topic0: Symbol = topics.get(0).unwrap().into_val(&env);
         assert_eq!(topic0, Symbol::new(&env, "market_closed_to_deposits"));
+    }
+
+    /// #1359: `emit_fee_retained_no_treasury` must publish exactly one
+    /// `fee_retained_no_treasury` event carrying the full retained fee, so the
+    /// "treasury unset" path stays observable on-chain (the fee is never
+    /// dropped or burned). Locks the wire shape: topics
+    /// `[event_name, version, market_id, user]` and a single `fee_amount` field.
+    #[test]
+    fn test_emit_fee_retained_no_treasury_documented_behavior() {
+        let env = Env::default();
+        let contract_id = env.register(MarketContract, ());
+
+        let market_id = 9u32;
+        let user = Address::generate(&env);
+        let fee_amount = 1_234i128; // non-zero fee retained in the contract
+
+        env.as_contract(&contract_id, || {
+            emit_fee_retained_no_treasury(&env, market_id, &user, fee_amount);
+        });
+
+        let events = env.events().all();
+        assert_eq!(events.len(), 1);
+
+        let event = events.first().unwrap();
+        assert_eq!(event.0, contract_id);
+
+        let topics = &event.1;
+        assert_eq!(topics.len(), 4);
+
+        let topic0: Symbol = topics.get(0).unwrap().into_val(&env);
+        assert_eq!(topic0, Symbol::new(&env, "fee_retained_no_treasury"));
+    }
+        });
+
+        let events = env.events().all();
+        assert_eq!(events.len(), 1);
+
+        let event = events.first().unwrap();
+        assert_eq!(event.0, contract_id);
+
+        let topics = &event.1;
+        assert_eq!(topics.len(), 4);
+
+        let topic0: Symbol = topics.get(0).unwrap().into_val(&env);
+        assert_eq!(topic0, Symbol::new(&env, "fee_retained_no_treasury"));
 
         let topic1: u32 = topics.get(1).unwrap().into_val(&env);
         assert_eq!(topic1, EVENT_VERSION);
@@ -2255,13 +2512,15 @@ mod tests {
         let topic2: u32 = topics.get(2).unwrap().into_val(&env);
         assert_eq!(topic2, market_id);
 
+        let topic3: Address = topics.get(3).unwrap().into_val(&env);
+        assert_eq!(topic3, user);
+
         let data: Map<Symbol, Val> = event.2.try_into_val(&env).unwrap();
-        let admin_val: Address = data.get(Symbol::new(&env, "admin")).unwrap().into_val(&env);
-        let closed_at_val: u64 = data
-            .get(Symbol::new(&env, "closed_at"))
+        assert_eq!(data.len(), 1);
+        let fee_val: i128 = data
+            .get(Symbol::new(&env, "fee_amount"))
             .unwrap()
             .into_val(&env);
-        assert_eq!(admin_val, admin);
-        assert_eq!(closed_at_val, closed_at);
+        assert_eq!(fee_val, fee_amount);
     }
 }
