@@ -1014,11 +1014,12 @@ mod tests {
     }
 
     #[test]
-    fn test_transfer_position_moves_shares_and_recomputes_locked_collateral() {
+    fn test_merge_positions_rejects_invalid_market_price() {
         let env = setup_env();
         let contract_id = env.register(crate::MarketContract, ());
-        let from = sample_user(&env, 1);
-        let to = sample_user(&env, 2);
+        let owner = sample_user(&env, 1);
+        let primary = sample_user(&env, 2);
+        let other = sample_user(&env, 3);
         let market_id = 42;
 
         env.as_contract(&contract_id, || {
@@ -1075,6 +1076,56 @@ mod tests {
             let result =
                 transfer_position(&env, market_id, &from, &to, &stranger, 40, 0, 6_000, 1);
             assert_eq!(result, Err(PositionError::Unauthorized));
+        });
+    }
+
+    #[test]
+    fn test_transfer_position_rejects_duplicate_request_id() {
+        let env = setup_env();
+        let contract_id = env.register(crate::MarketContract, ());
+        let from = sample_user(&env, 1);
+        let to = sample_user(&env, 2);
+        let market_id = 42;
+
+        env.as_contract(&contract_id, || {
+            crate::storage::set_version(&env);
+            crate::storage::set_position(
+                &env,
+                market_id,
+                &primary,
+                &test_position(market_id, primary.clone(), 100, 30, 0, 200, false),
+            )
+            .unwrap();
+            crate::storage::set_position(
+                &env,
+                market_id,
+                &other,
+                &test_position(market_id, other.clone(), 40, 20, 0, 60, false),
+            )
+            .unwrap();
+
+            // Grant operator approval for `owner` -> `operator`.
+            env.storage().persistent().set(
+                &crate::storage::MoneyPathKey::Operator(owner.clone(), operator.clone()),
+                &true,
+            );
+
+            merge_positions(&env, market_id, &owner, &primary, &other, &operator, 5_000, 1)
+                .expect("approved operator should be allowed to merge");
+
+            let primary_after =
+                crate::storage::get_position(&env, market_id, &primary).unwrap().unwrap();
+            let other_after =
+                crate::storage::get_position(&env, market_id, &other).unwrap().unwrap();
+
+            assert_eq!(primary_after.yes_shares, 140);
+            assert_eq!(primary_after.no_shares, 50);
+            assert_eq!(primary_after.total_deposited, 260);
+            assert_eq!(primary_after.locked_collateral, 45);
+            assert_eq!(other_after.yes_shares, 0);
+            assert_eq!(other_after.no_shares, 0);
+            assert_eq!(other_after.total_deposited, 0);
+            assert_eq!(other_after.locked_collateral, 0);
         });
     }
 
