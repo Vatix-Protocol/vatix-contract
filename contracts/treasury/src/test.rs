@@ -151,6 +151,32 @@ fn initialize_rejects_second_call() {
     assert!(!s.client.is_authorized_market(&other_market));
 }
 
+// ── Issue #1402: is_authorized_market documented behavior ──
+
+/// `is_authorized_market` returns `true` only for markets currently registered
+/// as authorized to call `collect_fee`, and `false` for unknown or removed
+/// markets.
+#[test]
+fn is_authorized_market_reflects_registry() {
+    let s = setup();
+
+    // The market registered at initialize is authorized.
+    assert!(s.client.is_authorized_market(&s.market));
+
+    // An unknown market is not authorized.
+    let unknown = Address::generate(&s.env);
+    assert!(!s.client.is_authorized_market(&unknown));
+
+    // Adding a market authorizes it.
+    s.client.add_market(&s.admin, &unknown);
+    assert!(s.client.is_authorized_market(&unknown));
+
+    // Removing a market revokes its authorization.
+    s.client.remove_market(&s.admin, &unknown);
+    assert!(!s.client.is_authorized_market(&unknown));
+    assert!(s.client.is_authorized_market(&s.market));
+}
+
 // ── Issue #1022: address timelock blocks execute_market_contract/execute_stakeholders ──
 
 /// `execute_market_contract` called before `effective_at` must return
