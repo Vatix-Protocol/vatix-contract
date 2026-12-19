@@ -2224,4 +2224,77 @@ mod tests {
         assert_eq!(new_val, new_key);
         assert_eq!(updated_val, updated_at);
     }
+
+    #[test]
+    fn test_emit_oracle_adapter_configured() {
+        use crate::types::AdapterType;
+
+        let env = Env::default();
+        let contract_id = env.register(MarketContract, ());
+        let configured_at = 1_700_000_000u64;
+        env.ledger().set_timestamp(configured_at);
+
+        env.as_contract(&contract_id, || {
+            emit_oracle_adapter_configured(&env, AdapterType::Reflector, true);
+        });
+
+        let events = env.events().all();
+        assert_eq!(events.len(), 1);
+
+        let event = events.first().unwrap();
+        let topics = &event.1;
+        assert_eq!(topics.len(), 2);
+
+        let topic0: Symbol = topics.get(0).unwrap().into_val(&env);
+        assert_eq!(topic0, Symbol::new(&env, "oracle_adapter_configured"));
+
+        let topic1: AdapterType = topics.get(1).unwrap().into_val(&env);
+        assert_eq!(topic1, AdapterType::Reflector);
+
+        let data: Map<Symbol, Val> = event.2.try_into_val(&env).unwrap();
+        let enabled_val: bool = data
+            .get(Symbol::new(&env, "enabled"))
+            .unwrap()
+            .into_val(&env);
+        let configured_at_val: u64 = data
+            .get(Symbol::new(&env, "configured_at"))
+            .unwrap()
+            .into_val(&env);
+        assert!(enabled_val);
+        assert_eq!(configured_at_val, configured_at);
+
+        // Disabling an adapter publishes a distinct event carrying `enabled = false`.
+        let env2 = Env::default();
+        let contract_id2 = env2.register(MarketContract, ());
+        env2.ledger().set_timestamp(configured_at + 1);
+
+        env2.as_contract(&contract_id2, || {
+            emit_oracle_adapter_configured(&env2, AdapterType::Pyth, false);
+        });
+
+        let events2 = env2.events().all();
+        assert_eq!(events2.len(), 1);
+
+        let event2 = events2.first().unwrap();
+        let topics2 = &event2.1;
+        assert_eq!(topics2.len(), 2);
+
+        let topic0_2: Symbol = topics2.get(0).unwrap().into_val(&env2);
+        assert_eq!(topic0_2, Symbol::new(&env2, "oracle_adapter_configured"));
+
+        let topic1_2: AdapterType = topics2.get(1).unwrap().into_val(&env2);
+        assert_eq!(topic1_2, AdapterType::Pyth);
+
+        let data2: Map<Symbol, Val> = event2.2.try_into_val(&env2).unwrap();
+        let enabled_val2: bool = data2
+            .get(Symbol::new(&env2, "enabled"))
+            .unwrap()
+            .into_val(&env2);
+        let configured_at_val2: u64 = data2
+            .get(Symbol::new(&env2, "configured_at"))
+            .unwrap()
+            .into_val(&env2);
+        assert!(!enabled_val2);
+        assert_eq!(configured_at_val2, configured_at + 1);
+    }
 }
