@@ -522,6 +522,17 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_collateral_token_rejects_user_account() {
+        let env = soroban_sdk::Env::default();
+        let user_account = Address::generate(&env);
+        assert!(user_account.executable().is_none());
+        assert_eq!(
+            validate_collateral_token(&user_account),
+            Err(ContractError::InvalidToken)
+        );
+    }
+
+    #[test]
     fn test_market_creation_rejects_non_sac_collateral_token() {
         let env = soroban_sdk::Env::default();
         let question = String::from_str(&env, "Valid question?");
@@ -811,6 +822,29 @@ mod tests {
             validate_fee_waiver_account(&admin, &admin),
             Err(ContractError::InvalidFeeWaiverAccount)
         );
+    }
+
+    /// #1382: `validate_fee_waiver_account` must reject contract addresses and
+    /// the current admin, and accept an ordinary user account.
+    #[test]
+    fn test_validate_fee_waiver_account_documented_behavior() {
+        let env = soroban_sdk::Env::default();
+        let admin = Address::generate(&env);
+        let user = Address::generate(&env);
+        let contract_id = env.register(crate::MarketContract, ());
+
+        // Contract address is rejected.
+        assert_eq!(
+            validate_fee_waiver_account(&contract_id, &admin),
+            Err(ContractError::InvalidFeeWaiverAccount)
+        );
+        // Current admin is rejected (self-waiver).
+        assert_eq!(
+            validate_fee_waiver_account(&admin, &admin),
+            Err(ContractError::InvalidFeeWaiverAccount)
+        );
+        // A regular user account distinct from the admin is accepted.
+        assert!(validate_fee_waiver_account(&user, &admin).is_ok());
     }
 
     #[test]

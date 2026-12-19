@@ -1415,6 +1415,48 @@ mod deposit_withdraw_sequences {
         assert_eq!((p.total_deposited, p.locked_collateral), (0, 0));
     }
 
+    /// #1379: the same guarantee, stated as the documented invariant rather
+    /// than a single hard-coded amount. After a full withdrawal the
+    /// protocol-wide `CollateralBalance` is zero, so *any* trade that would
+    /// lock collateral — here a YES buy at the market price, whose lock is
+    /// `shares * price_bps / 10_000` — must be rejected with
+    /// `InsufficientCollateral` and leave the position untouched. If the
+    /// withdraw stopped debiting `CollateralBalance`, the paid-out collateral
+    /// would silently back the new lock and this test would fail.
+    #[test]
+    fn withdrawn_collateral_cannot_back_new_trades_invariant() {
+        let h = Harness::new(0, false, false);
+        let deposit = 1_000_000i128;
+        h.client.deposit_collateral(&h.user, &h.market_id, &deposit);
+        h.skip_cooldown();
+        assert_eq!(h.try_withdraw(deposit), Ok(()));
+
+        // Everything was paid out: no protocol balance, no market balance.
+        let protocol_balance = h.env.as_contract(&h.market_addr, || {
+            storage::get_collateral_balance(&h.env, &h.user)
+        });
+        assert_eq!(protocol_balance, 0);
+        assert_eq!(h.token.balance(&h.market_addr), 0);
+        assert_eq!(h.token.balance(&h.user), USER_FUNDS);
+
+        // A trade that would lock `shares * PRICE_BPS / 10_000` collateral
+        // cannot be backed by the already-paid-out funds.
+        let shares = 2i128;
+        let prospective_lock = shares * PRICE_BPS / 10_000;
+        assert!(prospective_lock > 0);
+        let result =
+            h.client
+                .try_update_position(&h.user, &h.market_id, &shares, &0i128, &PRICE_BPS);
+        assert_eq!(result.err(), Some(Ok(ContractError::InsufficientCollateral)));
+
+        // The rejected trade left no shares and no lock behind.
+        let p = h.position();
+        assert_eq!(
+            (p.yes_shares, p.no_shares, p.total_deposited, p.locked_collateral),
+            (0, 0, 0, 0)
+        );
+    }
+
     /// Deterministic coverage for invariant 10 (#1108): a waived user
     /// withdrawing their entire available balance in one call succeeds, pays
     /// no fee, and leaves the position/market/user balances exactly as the
@@ -1465,18 +1507,28 @@ mod deposit_withdraw_sequences {
         );
     }
 
-    /// Focused coverage for `prop_fee_on_top_boundary_is_exact` (#1378): pins
-    /// invariant 7's exact fee-on-top boundary — the largest fitting amount
-    /// succeeds and leaves only fee dust, and one stroop more fails closed
-    /// without mutating the position.
+    /// Focused coverage for `repeated_round_trips_at_max_fee_stay_non_negative`:
+    /// repeated full round-trips at a 100 % fee never push `total_deposited`
+    /// below zero, and the position never becomes over-withdrawable.
     #[test]
-    fn fee_on_top_boundary_is_exact_documented_behavior() {
-        let mut runner = proptest::test_runner::TestRunner::deterministic();
-        let strategy = (arb_fee_bps(), 1i128..=1_000_000_000i128);
+    fn repeated_round_trips_at_max_fee_never_go_negative() {
+        let h = Harness::new(10_000, false, true);
+        let deposit = 1_001i128;
+        let mut routed = 0i128;
 
-        for _ in 0..32 {
-            let (fee_bps, deposit) = strategy.new_tree(&mut runner).unwrap().current();
-            let h = Harness::new(fee_bps, false, false);
+        for round in 0..5 {
+            h.client.deposit_collateral(&h.user, &h.market_id, &deposit);
+            h.skip_cooldown();
+
+            let max = h.max_withdrawable();
+            assert!(max > 0, "round {round}: expected a withdrawable amount");
+            assert_eq!(h.try_withdraw(max), Ok(()));
+
+            routed += h.fee(max);
+            let p = h.position();
+            // The documented invariant: total_deposited never goes negative.
+            assert!(
+                p.total_deposited >=
             h.client.deposit_collateral(&h.user, &h.market_id, &deposit);
             h.skip_cooldown();
 
