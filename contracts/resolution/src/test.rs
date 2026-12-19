@@ -1748,6 +1748,41 @@ fn slash_collateral_emits_collateral_slashed_event() {
     assert_eq!(balance(&env, &token, &recipient), 10_000_000i128);
 }
 
+// ── Issue #1413: slash_collateral documented behavior ─────────────────────────
+
+/// `slash_collateral` is documented as "Slash the full collateral of an
+/// incorrect proposer (admin only)". This test pins that contract: the admin
+/// call slashes the *entire* deposited balance to the recipient, and a
+/// non-admin caller is rejected with `NotAdmin` while the balance is left
+/// untouched.
+#[test]
+fn slash_collateral_slashes_full_collateral_admin_only() {
+    let env = Env::default();
+    let (client, admin, _market_contract, token) = setup(&env);
+
+    let proposer = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let stranger = Address::generate(&env);
+
+    fund(&env, &token, &proposer, 7_500_000i128);
+    client.deposit_collateral(&proposer, &token, &7_500_000i128);
+    assert_eq!(client.get_proposer_collateral(&proposer), 7_500_000i128);
+
+    // Failure path: a non-admin cannot slash, and nothing moves.
+    assert_eq!(
+        client.try_slash_collateral(&stranger, &proposer, &token, &recipient),
+        Err(Ok(ContractError::NotAdmin))
+    );
+    assert_eq!(client.get_proposer_collateral(&proposer), 7_500_000i128);
+    assert_eq!(balance(&env, &token, &recipient), 0i128);
+
+    // Admin path: the full collateral is slashed to the recipient.
+    let slashed = client.slash_collateral(&admin, &proposer, &token, &recipient);
+    assert_eq!(slashed, 7_500_000i128);
+    assert_eq!(client.get_proposer_collateral(&proposer), 0i128);
+    assert_eq!(balance(&env, &token, &recipient), 7_500_000i128);
+}
+
 // ── Issue #912 / #920: challenge window and dispute events ────────────────────
 
 fn count_events(env: &Env, name: &str) -> u32 {
