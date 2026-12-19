@@ -1286,4 +1286,82 @@ mod deposit_withdraw_sequences {
             h.position().total_deposited
         );
     }
+
+    /// Focused coverage for `prop_deposit_withdraw_sequence_never_underflows`:
+    /// drives the same random operation sequences through the same harness and
+    /// asserts the documented invariants 6–10 after every operation, so the
+    /// property's behavior is pinned even if the proptest itself is weakened.
+    #[test]
+    fn deposit_withdraw_sequence_never_underflows_documented_behavior() {
+        let mut runner = proptest::test_runner::TestRunner::deterministic();
+        let strategy = (
+            arb_fee_bps(),
+            any::<bool>(),
+            any::<bool>(),
+            proptest::collection::vec(arb_op(), 1..24),
+        );
+
+        for _ in 0..32 {
+            let (fee_bps, waived, with_treasury, ops) =
+                strategy.new_tree(&mut runner).unwrap().current();
+            let h = Harness::new(fee_bps, waived, with_treasury);
+            let mut model = Model { user: USER_FUNDS, ..Model::default() };
+
+            for op in ops {
+                match op {
+                    Op::Deposit(amount) => {
+                        h.client.deposit_collateral(&h.user, &h.market_id, &amount);
+                        model.deposited += amount;
+                        model.user -= amount;
+                        model.market += amount;
+                        model.last_deposit = Some(h.env.ledger().timestamp());
+                    }
+                    Op::Withdraw(amount) => {
+                        h.skip_cooldown();
+                        check_withdraw(&h, &mut model, amount).unwrap();
+                    }
+                    Op::WithdrawMax => {
+                        h.skip_cooldown();
+                        let max = h.max_withdrawable();
+                        if max > 0 {
+                            check_withdraw(&h, &mut model, max).unwrap();
+                            assert!(h.available() >= 0);
+                        }
+                    }
+                    Op::WithdrawMaxPlusOne => {
+                        h.skip_cooldown();
+                        let over = h.max_withdrawable() + 1;
+                        let before = h.position();
+                        assert_eq!(
+                            h.try_withdraw(over),
+                            Err(ContractError::InsufficientCollateral)
+                        );
+                        assert_eq!(h.position(), before);
+                    }
+                    Op::WithdrawImmediately(amount) => {
+                        check_withdraw(&h, &mut model, amount).unwrap();
+                    }
+                    Op::WithdrawExtreme(amount) => {
+                        h.skip_cooldown();
+                        let before = h.position();
+                        assert!(h.try_withdraw(amount).is_err());
+                        assert_eq!(h.position(), before);
+                    }
+                    Op::Trade(yes) => {
+                        let before = h.position();
+                        let traded = h
+                            .client
+                            .try_update_position(&h.user, &h.market_id, &yes, &0i128, &PRICE_BPS)
+                            .is_ok();
+                        let after = h.position();
+                        assert_eq!(after.total_deposited, before.total_deposited);
+                        if !traded {
+                            assert_eq!(after, before);
+                        }
+                    }
+                }
+                check_invariants(&h, &model).unwrap();
+            }
+        }
+    }
 }
