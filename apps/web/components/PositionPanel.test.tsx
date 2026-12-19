@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { PositionPanel } from "./PositionPanel";
 
@@ -35,5 +35,24 @@ describe("PositionPanel live position", () => {
     rerender(<PositionPanel marketId="9" />);
     await waitFor(() => expect(getPosition).toHaveBeenCalledWith(9, "G_BOB"));
     expect(getPosition).toHaveBeenCalledTimes(3);
+  });
+
+  it("renders the null empty state and scrolls to the deposit form when the CTA is clicked", async () => {
+    const scrollIntoView = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoView;
+
+    render(<PositionPanel marketId="7" />);
+
+    expect(await screen.findByText("No open position")).toBeInTheDocument();
+    expect(
+      screen.getByText("You don't have an active position in this market yet."),
+    ).toBeInTheDocument();
+
+    const cta = screen.getByRole("button", {
+      name: "Deposit funds to open a position in this market",
+    });
+    fireEvent.click(cta);
+
+    expect(scrollIntoView).toHaveBeenCalledWith({ behavior: "smooth", block: "center" });
   });
 });
