@@ -630,6 +630,38 @@ mod fee_rounding_invariants {
             }
         }
 
+        /// Focused check of the documented contract of
+        /// `prop_fee_rounding_never_overflows_or_exceeds_amount`: for every
+        /// valid `(amount, fee_rate_bps)` pair the fee never overflows, never
+        /// exceeds `amount`, and the floor-division dust rule
+        /// (`amount * bps == fee * 10_000 + dust`, `0 <= dust < 10_000`) holds.
+        #[test]
+        fn prop_fee_rounding_documented_behavior_holds(
+            amount in 1i128..=10_000_000_000i128,
+            fee_rate_bps in 0i128..=10_000i128,
+        ) {
+            let fee_amount = validation::calculate_fee(amount, fee_rate_bps)
+                .expect("calculate_fee must not error for valid inputs");
+
+            // Never overflows: the fee is representable and non-negative.
+            prop_assert!(fee_amount >= 0, "fee_amount={fee_amount} negative");
+
+            // Never exceeds the amount it is charged on.
+            prop_assert!(fee_amount <= amount,
+                "fee_amount={fee_amount} exceeds amount={amount} at bps={fee_rate_bps}");
+
+            // Floor-division dust rule: the remainder is strictly below 10_000.
+            let product = amount.checked_mul(fee_rate_bps)
+                .expect("amount * fee_rate_bps must not overflow in this range");
+            let dust = product - fee_amount * 10_000;
+            prop_assert!((0..10_000).contains(&dust),
+                "dust={dust} out of [0, 10_000) for amount={amount} bps={fee_rate_bps}");
+
+            // The on-top-of deduction (amount + fee) must not overflow either.
+            prop_assert!(amount.checked_add(fee_amount).is_some(),
+                "amount + fee_amount overflowed for amount={amount} fee={fee_amount}");
+        }
+
         /// At the maximum fee rate (10_000 bps = 100%), fee_amount must equal
         /// amount exactly (no rounding loss at the boundary rate).
         #[test]
