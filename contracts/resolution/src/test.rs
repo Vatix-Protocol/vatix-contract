@@ -785,20 +785,28 @@ fn shrinking_default_does_not_move_existing_candidate_deadline() {
         &proposed_window,
         &BOND,
     );
-    let deadline_before = client
-        .get_candidate(&candidate_id)
-        .unwrap()
-        .challenge_deadline;
+    let candidate_before = client.get_candidate(&candidate_id).unwrap();
+    let deadline_before = candidate_before.challenge_deadline;
+    // The deadline is pinned to the caller-supplied window at proposal time.
+    assert_eq!(
+        deadline_before,
+        candidate_before.proposed_at + proposed_window
+    );
 
     // Shrink the default to its minimum -- if this had any binding effect on
     // live candidates, the deadline read below would move.
     client.set_default_challenge_window(&admin, &60);
+    assert_eq!(client.get_default_challenge_window(), 60);
 
     let deadline_after = client
         .get_candidate(&candidate_id)
         .unwrap()
         .challenge_deadline;
     assert_eq!(deadline_before, deadline_after);
+    assert_eq!(
+        deadline_after,
+        candidate_before.proposed_at + proposed_window
+    );
 }
 
 /// Regression for #723, other half: shrinking the default must not clamp or
@@ -1368,22 +1376,51 @@ fn propose_rejects_when_market_has_disabled_v1() {
 
     let proposer = Address::generate(&env);
     fund(&env, &token, &proposer, BOND);
-    let err = client
-        .try_propose(
-            &proposer,
-            &1u32,
-            &true,
-            &signature(&env),
-            &(env.ledger().timestamp() + 60),
-            &evidence(&env),
-            &60,
-            &BOND,
-        )
-        .unwrap_err()
-        .unwrap();
-    assert_eq!(err, ContractError::Unauthorized);
+    let expiry = env.ledger().timestamp() + MIN_WINDOW + 3_600;
+    let result = client.try_propose(
+        &proposer,
+        &1u32,
+        &true,
+        &signature(&env),
+        &expiry,
+        &evidence(&env),
+        &MIN_WINDOW,
+        &BOND,
+    );
+    assert_eq!(
+        result,
+        Err(Ok(ContractError::Unauthorized)),
+        "propose must fail closed with Unauthorized when the market has disabled V1 signatures"
+    );
     // No candidate should have been recorded for the market.
     assert!(client.get_candidate_id_for_market(&1u32).is_none());
+}
+
+/// The mock market's `verify_signature` accepts any signature except the
+/// reserved all-zero one, and rejects outright once V1 has been disabled via
+/// `set_v1_disabled` (#1404).
+#[test]
+fn verify_signature_accepts_non_zero_and_rejects_zero_or_v1_disabled() {
+    let env = Env::default();
+    let (_, _, market_contract, _) = setup(&env);
+    let market = MockMarketClient::new(&env, &market_contract);
+
+    // Any non-zero signature is accepted.
+    assert_eq!(market.try_verify_signature(&1u32, &true, &signature(&env)), Ok(Ok(())));
+
+    // The reserved all-zero signature is rejected.
+    let zero = BytesN::from_array(&env, &[0u8; 64]);
+    assert_eq!(
+        market.try_verify_signature(&1u32, &true, &zero),
+        Err(Ok(ContractError::Unauthorized))
+    );
+
+    // Once V1 is disabled, even a valid non-zero signature is rejected.
+    market.set_v1_disabled(&true);
+    assert_eq!(
+        market.try_verify_signature(&1u32, &true, &signature(&env)),
+        Err(Ok(ContractError::Unauthorized))
+    );
 }
 
 /// `finalize` must invoke the market contract's `resolve_market` with the

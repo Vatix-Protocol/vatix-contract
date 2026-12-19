@@ -536,3 +536,40 @@ fn withdraw_fees_rejects_non_admin_invalid_amount_and_overdraw_without_changing_
         assert_eq!(balance(&s.env, &s.token, &recipient), 0);
     }
 }
+
+// ── Issue #1403: list_markets returns every authorized market ────────────────
+
+/// `list_markets` must return every market contract currently authorized to
+/// call `collect_fee` — the market registered at `initialize` plus each one
+/// added via `add_market` — and must drop markets removed via `remove_market`.
+#[test]
+fn list_markets_returns_every_authorized_market() {
+    let s = setup();
+    let second = Address::generate(&s.env);
+    let third = Address::generate(&s.env);
+
+    // The market registered at `initialize` is authorized and listed.
+    let initial = s.client.list_markets();
+    assert_eq!(initial.len(), 1);
+    assert!(initial.contains(&s.market));
+    assert!(s.client.is_authorized_market(&s.market));
+
+    s.client.add_market(&s.admin, &second);
+    s.client.add_market(&s.admin, &third);
+
+    let markets = s.client.list_markets();
+    assert_eq!(markets.len(), 3);
+    for market in [&s.market, &second, &third] {
+        assert!(markets.contains(market));
+        assert!(s.client.is_authorized_market(market));
+    }
+
+    // A removed market is no longer authorized and no longer listed.
+    s.client.remove_market(&s.admin, &second);
+    let after_removal = s.client.list_markets();
+    assert_eq!(after_removal.len(), 2);
+    assert!(!after_removal.contains(&second));
+    assert!(!s.client.is_authorized_market(&second));
+    assert!(after_removal.contains(&s.market));
+    assert!(after_removal.contains(&third));
+}
