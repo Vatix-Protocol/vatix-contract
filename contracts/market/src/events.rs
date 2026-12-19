@@ -1918,6 +1918,51 @@ mod tests {
     }
 
     #[test]
+    fn test_emit_large_withdraw() {
+        let env = Env::default();
+        let contract_id = env.register(MarketContract, ());
+
+        let market_id = 1u32;
+        let user = Address::generate(&env);
+        let amount = 1_000_000i128;
+        let timestamp = 1234567890u64;
+
+        env.as_contract(&contract_id, || {
+            emit_large_withdraw(&env, &user, market_id, amount, timestamp);
+        });
+
+        let events = env.events().all();
+        assert_eq!(events.len(), 1);
+
+        let event = events.first().unwrap();
+        let topics = &event.1;
+
+        let topic0: Symbol = topics.get(0).unwrap().into_val(&env);
+        assert_eq!(topic0, Symbol::new(&env, "large_withdraw"));
+
+        let topic1: u32 = topics.get(1).unwrap().into_val(&env);
+        assert_eq!(topic1, EVENT_VERSION);
+
+        let topic2: Address = topics.get(2).unwrap().into_val(&env);
+        assert_eq!(topic2, user);
+
+        let topic3: u32 = topics.get(3).unwrap().into_val(&env);
+        assert_eq!(topic3, market_id);
+
+        let data: Map<Symbol, Val> = event.2.try_into_val(&env).unwrap();
+        let amount_val: i128 = data
+            .get(Symbol::new(&env, "amount"))
+            .unwrap()
+            .into_val(&env);
+        let timestamp_val: u64 = data
+            .get(Symbol::new(&env, "timestamp"))
+            .unwrap()
+            .into_val(&env);
+        assert_eq!(amount_val, amount);
+        assert_eq!(timestamp_val, timestamp);
+    }
+
+    #[test]
     fn test_emit_withdraw_edge_case() {
         let env = Env::default();
         let contract_id = env.register(MarketContract, ());
