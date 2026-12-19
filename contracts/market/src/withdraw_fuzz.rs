@@ -157,6 +157,38 @@ proptest! {
         }
     }
 
+    /// #1440: `arb_withdraw_state` fuzzes the withdraw amount against the
+    /// available collateral: `deposited` is drawn first, `amount` is drawn from
+    /// `1..=deposited + 1` (so it may exceed the available balance), and the
+    /// shares/price are drawn independently of both.
+    #[test]
+    fn prop_arb_withdraw_state_fuzzes_amount_against_available(
+        (yes_shares, no_shares, price, deposited, amount) in arb_withdraw_state()
+    ) {
+        prop_assert!((0..=10_000_000).contains(&deposited),
+            "deposited={deposited} out of range");
+        prop_assert!((0..=1_000_000).contains(&yes_shares),
+            "yes_shares={yes_shares} out of range");
+        prop_assert!((0..=1_000_000).contains(&no_shares),
+            "no_shares={no_shares} out of range");
+        prop_assert!((0..=10_000).contains(&price), "price={price} out of range");
+
+        // The amount is fuzzed against the available collateral: it is always
+        // positive and never larger than `deposited + 1`, so it straddles the
+        // available balance (which is at most `deposited`).
+        prop_assert!(amount >= 1, "amount={amount} must be positive");
+        prop_assert!(amount <= deposited + 1,
+            "amount={amount} exceeds deposited + 1 = {}", deposited + 1);
+
+        // The shares/price are independent of the deposited amount, so the
+        // locked collateral they imply can exceed it — the strategy does not
+        // clamp `amount` to the available balance.
+        let locked = positions::calculate_locked_collateral(yes_shares, no_shares, price);
+        let available = deposited.saturating_sub(locked);
+        prop_assert!(available <= deposited);
+        prop_assert!(amount <= deposited + 1);
+    }
+
     /// Invariant B: on success, total_deposited decreases by exactly `amount`
     /// (fee rate explicitly 0 — the default is 50 bps — and no locked shares).
     #[test]
