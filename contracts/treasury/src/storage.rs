@@ -649,6 +649,50 @@ mod tests {
     }
 
     #[test]
+    fn test_set_deposits_paused_replay_is_a_noop() {
+        // Regression test for Issue #1393: `set_deposits_paused` is documented
+        // as idempotent, so replaying the same value must leave the stored flag
+        // and the observable storage state exactly as the first write left it.
+        let env = Env::default();
+        let contract_id = setup_versioned(&env);
+        env.as_contract(&contract_id, || {
+            set_deposits_paused(&env, true);
+            let stored_after_first = env
+                .storage()
+                .instance()
+                .get::<_, bool>(&StorageKey::DepositsPaused);
+            assert_eq!(stored_after_first, Some(true));
+
+            set_deposits_paused(&env, true); // replay
+            assert_eq!(
+                env.storage()
+                    .instance()
+                    .get::<_, bool>(&StorageKey::DepositsPaused),
+                stored_after_first,
+                "replayed pause must not rewrite the stored flag"
+            );
+            assert!(is_deposits_paused(&env));
+
+            set_deposits_paused(&env, false);
+            let stored_after_unpause = env
+                .storage()
+                .instance()
+                .get::<_, bool>(&StorageKey::DepositsPaused);
+            assert_eq!(stored_after_unpause, Some(false));
+
+            set_deposits_paused(&env, false); // replay
+            assert_eq!(
+                env.storage()
+                    .instance()
+                    .get::<_, bool>(&StorageKey::DepositsPaused),
+                stored_after_unpause,
+                "replayed unpause must not rewrite the stored flag"
+            );
+            assert!(!is_deposits_paused(&env));
+        });
+    }
+
+    #[test]
     fn test_is_deposits_paused_defaults_false_and_reads_stored_flag() {
         // Regression test for Issue #1294: an unset flag means deposits are
         // allowed (pre-#959 behavior), and the getter must reflect the stored

@@ -665,6 +665,84 @@ fn withdraw_fees_rejects_amount_above_balance_with_insufficient_balance_error() 
     assert_eq!(balance(&s.env, &s.token, &recipient), 0);
 }
 
+/// The rejection must come from `withdraw_fees`'s own balance check, not from
+/// a panic inside `token::Client::transfer`. The treasury's real token balance
+/// is deliberately left at zero while the tracked balance is funded, so a
+/// transfer attempt would panic; the call must still return the typed error.
+#[test]
+fn withdraw_fees_insufficient_balance_is_checked_before_token_transfer() {
+    let s = setup();
+    let funded = 1_000i128;
+    // Bookkeeping only: no tokens are minted to the treasury, so any
+    // `token::Client::transfer` would panic on insufficient token balance.
+    s.client.collect_fee(&s.market, &s.token, &1u32, &funded);
+    assert_eq!(s.client.token_balance(&s.token), funded);
+    assert_eq!(balance(&s.env, &s.token, &s.treasury_id), 0);
+
+    let recipient = Address::generate(&s.env);
+    let err = s
+        .client
+        .try_withdraw_fees(&s.admin, &s.token, &recipient, &(funded + 1))
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, TreasuryError::InsufficientBalance);
+
+    // The rejected call neither decremented the tracked balance nor moved
+    // any tokens.
+    assert_eq!(s.client.token_balance(&s.token), funded);
+    assert_eq!(balance(&s.env, &s.token, &recipient), 0);
+}
+
+// ── Issue #1394: collect_fee records per-token balances keyed by mint ────────
+
+/// `collect_fee` records a protocol fee from a registered market contract and
+/// keeps an independent balance per `token` mint (#484), so fees paid in
+/// different collateral tokens never collide. An unregistered caller is
+/// rejected with `CallerNotMarket` and records nothing.
+#[test]
+fn collect_fee_tracks_independent_balances_per_token_mint() {
+    let s = setup();
+    let token_a = s.token.clone();
+    let token_b = create_token(&s.env);
+
+    let fee_a = 1_000i128;
+    let fee_b = 2_500i128;
+
+    s.client.collect_fee(&s.market, &token_a, &1u32, &fee_a);
+    s.client.collect_fee(&s.market, &token_b, &2u32, &fee_b);
+
+    // Each mint has its own custodied balance and cumulative counter.
+    assert_eq!(s.client.token_balance(&token_a), fee_a);
+    assert_eq!(s.client.token_balance(&token_b), fee_b);
+    assert_eq!(s.client.get_cumulative_fees(&token_a), fee_a);
+    assert_eq!(s.client.get_cumulative_fees(&token_b), fee_b);
+    // The global counter sums both mints.
+    assert_eq!(s.client.total_collected(), fee_a + fee_b);
+
+    // Both mints are registered as fee-bearing tokens.
+    let fee_tokens = s.client.list_fee_tokens();
+    assert!(fee_tokens.contains(&token_a));
+    assert!(fee_tokens.contains(&token_b));
+    assert_eq!(fee_tokens.len(), 2);
+
+    // A further fee in `token_a` only moves `token_a`'s balance.
+    s.client.collect_fee(&s.market, &token_a, &1u32, &fee_a);
+    assert_eq!(s.client.token_balance(&token_a), fee_a * 2);
+    assert_eq!(s.client.token_balance(&token_b), fee_b);
+
+    // Failure path: an unregistered caller is rejected and records nothing.
+    let stranger = Address::generate(&s.env);
+    let err = s
+        .client
+        .try_collect_fee(&stranger, &token_b, &2u32, &fee_b)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, TreasuryError::CallerNotMarket);
+    assert_eq!(s.client.token_balance(&token_b), fee_b);
+    assert_eq!(s.client.get_cumulative_fees(&token_b), fee_b);
+    assert_eq!(s.client.total_collected(), fee_a * 2 + fee_b);
+}
+
 // ── Issue #1190: withdraw_fees rejects non-admin, bad amounts, overdraw ──
 
 /// A non-admin caller gets `Unauthorized`, a non-positive amount gets
@@ -695,6 +773,31 @@ fn withdraw_fees_rejects_non_admin_invalid_amount_and_overdraw_without_changing_
         assert_eq!(s.client.token_balance(&s.token), funded);
         assert_eq!(balance(&s.env, &s.token, &recipient), 0);
     }
+}
+
+// ── Issue #1392: get_authorized_markets documented behavior ──────────────────
+
+/// `storage::get_authorized_markets` returns the full list of markets
+/// authorized to call `collect_fee`, and an empty list (rather than erroring)
+/// when nothing has been registered yet.
+#[test]
+fn get_authorized_markets_returns_full_list_and_empty_when_unregistered() {
+    let env = Env::default();
+
+    // Nothing registered yet: empty list, no error.
+    let empty = crate::storage::get_authorized_markets(&env);
+    assert_eq!(empty.len(), 0);
+
+    // After registration: the full list is returned, in order.
+    let first = Address::generate(&env);
+    let second = Address::generate(&env);
+    let markets: Vec<Address> = soroban_sdk::vec![&env, first.clone(), second.clone()];
+    crate::storage::set_authorized_markets(&env, &markets);
+
+    let stored = crate::storage::get_authorized_markets(&env);
+    assert_eq!(stored.len(), 2);
+    assert_eq!(stored.get(0).unwrap(), first);
+    assert_eq!(stored.get(1).unwrap(), second);
 }
 
 // ── Issue #1399: set_market_contract admin-only registration ─────────────────
