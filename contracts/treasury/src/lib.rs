@@ -800,6 +800,127 @@ impl TreasuryContract {
     }
 }
 
+/// #1397: `add_market` documented behavior — registration, idempotency, and
+/// admin-only access. Kept in `lib.rs` so the contract's documented surface is
+/// pinned next to the implementation it describes.
+#[cfg(test)]
+mod add_market_behavior_tests {
+    use super::*;
+    use soroban_sdk::testutils::Address as _;
+
+    fn setup() -> (Env, TreasuryContractClient<'static>, Address, Address) {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let market = Address::generate(&env);
+        let treasury_id = env.register(TreasuryContract, ());
+        let client: TreasuryContractClient<'static> =
+            unsafe { core::mem::transmute(TreasuryContractClient::new(&env, &treasury_id)) };
+        client.initialize(&admin, &market);
+        (env, client, admin, market)
+    }
+
+    /// Registering a new market adds it to the authorized registry.
+    #[test]
+    fn add_market_registers_market() {
+        let (env, client, admin, market) = setup();
+        let new_market = Address::generate(&env);
+
+        assert!(!client.is_authorized_market(&new_market));
+        client.add_market(&admin, &new_market);
+
+        assert!(client.is_authorized_market(&new_market));
+        let markets = client.list_markets();
+        assert!(markets.contains(&market));
+        assert!(markets.contains(&new_market));
+        assert_eq!(markets.len(), 2);
+    }
+
+    /// Re-registering an already-registered market is a no-op: the registry is
+    /// unchanged and no second `MarketAdded` event is emitted.
+    #[test]
+    fn add_market_is_idempotent() {
+        let (env, client, admin, _market) = setup();
+        let new_market = Address::generate(&env);
+
+        client.add_market(&admin, &new_market);
+        let after_first = client.list_markets();
+        let events_after_first = env.events().all().len();
+
+        client.add_market(&admin, &new_market);
+
+        assert_eq!(client.list_markets(), after_first);
+        assert_eq!(env.events().all().len(), events_after_first);
+    }
+
+    /// Only the admin may register a market; any other caller is rejected with
+    /// `Unauthorized` and the registry is left untouched.
+    #[test]
+    fn add_market_rejects_non_admin() {
+        let (env, client, _admin, market) = setup();
+        let attacker = Address::generate(&env);
+        let new_market = Address::generate(&env);
+
+        let result = client.try_add_market(&attacker, &new_market);
+        assert_eq!(result, Err(Ok(TreasuryError::Unauthorized)));
+
+        assert!(!client.is_authorized_market(&new_market));
+        let markets = client.list_markets();
+        assert!(markets.contains(&market));
+        assert_eq!(markets.len(), 1);
+    }
+}
+
+/// #1396: `transfer_admin` documented behavior — immediate admin transfer with
+/// no timelock, and admin-only access.
+#[cfg(test)]
+mod transfer_admin_behavior_tests {
+    use super::*;
+    use soroban_sdk::testutils::Address as _;
+
+    fn setup() -> (Env, TreasuryContractClient<'static>, Address, Address) {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let market = Address::generate(&env);
+        let treasury_id = env.register(TreasuryContract, ());
+        let client: TreasuryContractClient<'static> =
+            unsafe { core::mem::transmute(TreasuryContractClient::new(&env, &treasury_id)) };
+        client.initialize(&admin, &market);
+        (env, client, admin, market)
+    }
+
+    /// `transfer_admin` transfers admin immediately to `new_admin` with no
+    /// timelock: the new admin is effective on the very next call.
+    #[test]
+    fn transfer_admin_is_immediate() {
+        let (env, client, admin, _market) = setup();
+        let new_admin = Address::generate(&env);
+
+        assert_eq!(client.admin(), Ok(admin.clone()));
+        client.transfer_admin(&admin, &new_admin);
+        assert_eq!(client.admin(), Ok(new_admin.clone()));
+
+        // No timelock: the new admin can immediately exercise admin-only powers.
+        let new_market = Address::generate(&env);
+        client.add_market(&new_admin, &new_market);
+        assert!(client.is_authorized_market(&new_market));
+    }
+
+    /// Only the current admin may transfer admin; any other caller is rejected
+    /// with `Unauthorized` and the admin is left unchanged.
+    #[test]
+    fn transfer_admin_rejects_non_admin() {
+        let (env, client, admin, _market) = setup();
+        let attacker = Address::generate(&env);
+        let new_admin = Address::generate(&env);
+
+        let result = client.try_transfer_admin(&attacker, &new_admin);
+        assert_eq!(result, Err(Ok(TreasuryError::Unauthorized)));
+        assert_eq!(client.admin(), Ok(admin));
+    }
+}
+
 /// Guard: reject operations that are not permitted under the current emergency
 /// mode (Issue #662).
 ///

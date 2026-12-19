@@ -1423,7 +1423,7 @@ pub fn get_market_adapter_config(
 // Storage required by the deposit/trade/withdraw implementations. Variant
 // names preserve the pre-#1003 money-path key encodings.
 #[soroban_sdk::contracttype]
-enum MoneyPathKey {
+pub(crate) enum MoneyPathKey {
     Market(u32),
     Position(u32, Address),
     DepositLock,

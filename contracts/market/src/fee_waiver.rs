@@ -192,7 +192,7 @@ mod tests {
     use crate::storage;
     use soroban_sdk::{
         testutils::{Address as _, Events as _},
-        Address, Env,
+        Address, Env, IntoVal, Map, Symbol, TryFromVal, TryIntoVal, Val,
     };
 
     pub(super) fn setup(env: &Env) -> (Address, Address) {
@@ -500,6 +500,76 @@ mod tests {
         assert!(!is_waiver);
     }
 
+    /// #1372: `add_fee_waiver` must hold to its documented contract in one
+    /// place — admin auth, idempotency, the `MAX_FEE_WAIVERS` cap error, and
+    /// the `FeeWaiverAdded` event payload.
+    #[test]
+    fn add_fee_waiver_documented_behavior() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (contract_id, admin) = setup(&env);
+        let waiver = Address::generate(&env);
+
+        // Admin auth: a non-admin caller is rejected and writes nothing.
+        let non_admin = Address::generate(&env);
+        let result = env.as_contract(&contract_id, || add_fee_waiver(&env, &non_admin, &waiver));
+        assert_eq!(result, Err(ContractError::NotAdmin));
+        assert!(!env.as_contract(&contract_id, || has_fee_waiver(&env, &waiver)));
+
+        // Real add: one entry, one `FeeWaiverAdded` event carrying the waived
+        // account as topic and the acting admin in the payload.
+        env.as_contract(&contract_id, || {
+            add_fee_waiver(&env, &admin, &waiver).expect("admin add must succeed");
+        });
+        let count = env.as_contract(&contract_id, || storage::get_fee_waivers(&env).len());
+        assert_eq!(count, 1, "real add must append exactly one entry");
+
+        let events = env.events().all();
+        assert_eq!(events.len(), 1, "real add must emit exactly one event");
+        let (_, topics, data) = events.last().expect("event published");
+        let name = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+        assert_eq!(name, Symbol::new(&env, "fee_waiver_added"));
+        let account: Address = topics.get(1).unwrap().into_val(&env);
+        assert_eq!(account, waiver, "event topic must be the waived account");
+        let payload: Map<Symbol, Val> = data.try_into_val(&env).expect("event data is a map");
+        let event_admin: Address = payload
+            .get(Symbol::new(&env, "admin"))
+            .expect("admin field present")
+            .into_val(&env);
+        assert_eq!(event_admin, admin, "event must name the acting admin");
+        let added_at: u64 = payload
+            .get(Symbol::new(&env, "added_at"))
+            .expect("added_at field present")
+            .into_val(&env);
+        assert_eq!(added_at, env.ledger().timestamp());
+
+        // Idempotent: re-adding is a no-op — no growth, no second event.
+        env.as_contract(&contract_id, || {
+            add_fee_waiver(&env, &admin, &waiver).expect("duplicate add must not error");
+        });
+        let count = env.as_contract(&contract_id, || storage::get_fee_waivers(&env).len());
+        assert_eq!(count, 1, "duplicate add must not duplicate the entry");
+        assert_eq!(env.events().all().len(), 0, "duplicate add must emit no event");
+
+        // Cap: fill to MAX_FEE_WAIVERS, then the next add is rejected.
+        for _ in 1..storage::MAX_FEE_WAIVERS {
+            let addr = Address::generate(&env);
+            env.as_contract(&contract_id, || {
+                add_fee_waiver(&env, &admin, &addr).expect("add must succeed under cap");
+            });
+        }
+        let overflow = Address::generate(&env);
+        let result = env.as_contract(&contract_id, || add_fee_waiver(&env, &admin, &overflow));
+        assert_eq!(
+            result,
+            Err(ContractError::FeeWaiverCapReached),
+            "add at MAX_FEE_WAIVERS must return FeeWaiverCapReached"
+        );
+        let count = env.as_contract(&contract_id, || storage::get_fee_waivers(&env).len());
+        assert_eq!(count, storage::MAX_FEE_WAIVERS, "cap-rejected add must not grow the list");
+        assert!(!env.as_contract(&contract_id, || has_fee_waiver(&env, &overflow)));
+    }
+
     /// #1062 (3): removing the same address twice is a no-op the second time.
     #[test]
     fn remove_fee_waiver_twice_is_idempotent() {
@@ -530,6 +600,39 @@ mod tests {
         assert!(!is_waiver);
     }
 
+    /// #1437: `remove_fee_waiver` is admin-only — a non-admin caller is
+    /// rejected with `ContractError::NotAdmin` and the list is untouched.
+    #[test]
+    fn remove_fee_waiver_rejects_non_admin() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (contract_id, admin) = setup(&env);
+
+        let waiver = Address::generate(&env);
+        env.as_contract(&contract_id, || {
+            add_fee_waiver(&env, &admin, &waiver).expect("setup add should succeed");
+        });
+        assert_eq!(env.events().all().len(), 1, "setup add must emit one event");
+
+        let intruder = Address::generate(&env);
+        let result = env.as_contract(&contract_id, || {
+            remove_fee_waiver(&env, &intruder, &waiver)
+        });
+        assert_eq!(
+            result,
+            Err(ContractError::NotAdmin),
+            "non-admin caller must be rejected with NotAdmin"
+        );
+
+        // The rejected call must not remove the entry or emit an event.
+        assert_eq!(
+            env.events().all().len(),
+            0,
+            "rejected remove must emit no event"
+        );
+        let is_waiver = env.as_contract(&contract_id, || has_fee_waiver(&env, &waiver));
+        assert!(is_waiver, "rejected remove must leave the waiver in place");
+    }
 }
 
 #[cfg(test)]
@@ -620,5 +723,32 @@ mod fee_waiver_view_tests {
         client.initialize(&admin);
 
         assert!(!client.get_fee_waiver(&stranger));
+    }
+
+    /// `has_fee_waiver` returns `true` only for addresses holding a waiver and
+    /// is read-only: it performs no auth, so it succeeds with auth disabled.
+    #[test]
+    fn test_has_fee_waiver_true_only_for_waived_and_requires_no_auth() {
+        let env = Env::default();
+        // Deliberately no `mock_all_auths()`: `has_fee_waiver` must not call
+        // `require_auth`.
+        let contract_id = env.register(crate::MarketContract, ());
+        let admin = Address::generate(&env);
+        let waived = Address::generate(&env);
+        let stranger = Address::generate(&env);
+
+        env.as_contract(&contract_id, || {
+            storage::set_admin(&env, &admin);
+            storage::set_fee_waivers(&env, &soroban_sdk::Vec::from_array(&env, [waived.clone()]));
+        });
+
+        let waived_has = env.as_contract(&contract_id, || has_fee_waiver(&env, &waived));
+        assert!(waived_has, "has_fee_waiver must return true for a waived address");
+
+        let stranger_has = env.as_contract(&contract_id, || has_fee_waiver(&env, &stranger));
+        assert!(
+            !stranger_has,
+            "has_fee_waiver must return false for an address without a waiver"
+        );
     }
 }

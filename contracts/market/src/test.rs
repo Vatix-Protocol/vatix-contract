@@ -1230,6 +1230,54 @@ mod test {
         assert_eq!(err, crate::error::ContractError::OracleMessageExpired);
     }
 
+    /// The expiry check must fire before signature verification: when the
+    /// message is both expired and carries a bad signature, the error must be
+    /// `OracleMessageExpired` and never `InvalidSignature`.
+    #[test]
+    fn resolve_market_expiry_error_wins_over_invalid_signature() {
+        let (env, admin, client, _contract_id) = create_test_contract();
+
+        let question = String::from_str(&env, "Expiry before signature test");
+        let end_time = env.ledger().timestamp() + 86_400;
+
+        client.initialize_market(
+            &admin,
+            &question,
+            &end_time,
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &Address::generate(&env),
+            &None,
+        );
+
+        // Expired deadline AND a signature that cannot verify for this market.
+        let expires_at: u64 = env.ledger().timestamp() + 10;
+        env.ledger().set_timestamp(expires_at + 100);
+
+        let resolver = Address::generate(&env);
+        let market_id_str = String::from_str(&env, "1");
+        let bad_sig = BytesN::from_array(&env, &[0u8; 64]);
+        let err = client
+            .try_resolve_market(&resolver, &market_id_str, &true, &bad_sig, &expires_at)
+            .unwrap_err()
+            .unwrap();
+
+        assert_eq!(
+            err,
+            crate::error::ContractError::OracleMessageExpired,
+            "oracle message with expires_at in the past must be rejected with OracleMessageExpired (#24)"
+        );
+        assert_ne!(
+            err,
+            crate::error::ContractError::InvalidSignature,
+            "expired message must not surface InvalidSignature"
+        );
+
+        // The rejected call must not resolve the market.
+        let market = get_market_from_storage(&env, &contract_id, market_id);
+        assert_eq!(market.status, MarketStatus::Active);
+        assert_eq!(market.result, None);
+    }
+
     /// Market must remain `Active` (no state mutation) when `resolve_market`
     /// returns `OracleMessageExpired`.
     #[test]

@@ -178,6 +178,43 @@ proptest! {
             "replayed split moved additional value out of contract");
     }
 
+    /// Focused regression test for `prop_split_bond_replay_is_idempotent`'s
+    /// documented behavior: replaying the same forfeited-bond settlement for
+    /// the same `(market_id, round)` is a fail-closed no-op that moves no
+    /// additional value. Also asserts the failure path the comment names —
+    /// a replay must not emit a second `BondSlashed` event, so a replayed
+    /// finalize cannot double-distribute.
+    #[test]
+    fn prop_split_bond_replay_is_idempotent_focused(
+        total in 1i128..=1_000_000_000_000i128,
+        market_id in 1u32..=1_000u32,
+        round in 1u32..=1_000u32,
+    ) {
+        let env = Env::default();
+        let (contract_id, token, loser, winner) = setup(&env, total);
+
+        env.as_contract(&contract_id, || {
+            crate::split_bond(&env, market_id, round, &token, &loser, &winner, total);
+        });
+
+        let token_client = soroban_sdk::token::Client::new(&env, &token);
+        let winner_after_first = token_client.balance(&winner);
+        let contract_after_first = token_client.balance(&contract_id);
+        let events_after_first = env.events().all().len();
+
+        // Replay the exact same settlement: must be a fail-closed no-op.
+        env.as_contract(&contract_id, || {
+            crate::split_bond(&env, market_id, round, &token, &loser, &winner, total);
+        });
+
+        prop_assert_eq!(token_client.balance(&winner), winner_after_first,
+            "replayed split moved additional reward to winner");
+        prop_assert_eq!(token_client.balance(&contract_id), contract_after_first,
+            "replayed split moved additional value out of contract");
+        prop_assert_eq!(env.events().all().len(), events_after_first,
+            "replayed split emitted an additional event");
+    }
+
     /// Authz negative: without the contract's own authorization, an
     /// untrusted caller cannot drive the split. `mock_all_auths` is not
     /// enabled here, so the deny-by-default surface must reject the call
