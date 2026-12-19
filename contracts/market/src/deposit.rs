@@ -1004,6 +1004,42 @@ mod tests {
         assert!(result.is_ok());
     }
 
+    /// `DepositReentrancyGuard::acquire` must set the lock on success, reject a
+    /// second acquire with `ReentrantCall` while the lock is held, and release
+    /// the lock on `Drop` (RAII) so a later acquire succeeds again.
+    #[test]
+    fn test_acquire_sets_lock_rejects_reentry_and_releases_on_drop() {
+        let env = setup_env();
+        let contract_id = env.register(crate::MarketContract, ());
+
+        env.as_contract(&contract_id, || {
+            storage::set_version(&env);
+            assert!(!storage::is_deposit_locked(&env));
+
+            let guard = DepositReentrancyGuard::acquire(&env).unwrap();
+            assert!(
+                storage::is_deposit_locked(&env),
+                "acquire must set the deposit lock"
+            );
+
+            // Failure path: a second acquire while the lock is held must fail.
+            let second = DepositReentrancyGuard::acquire(&env);
+            assert_eq!(second.err(), Some(ContractError::ReentrantCall));
+
+            drop(guard);
+            assert!(
+                !storage::is_deposit_locked(&env),
+                "Drop must release the deposit lock"
+            );
+
+            // Lock is free again, so a fresh acquire succeeds.
+            let guard2 = DepositReentrancyGuard::acquire(&env).unwrap();
+            assert!(storage::is_deposit_locked(&env));
+            drop(guard2);
+            assert!(!storage::is_deposit_locked(&env));
+        });
+    }
+
     // --- #1360: deposit_collateral documented behavior ---
 
     /// Holds `deposit_collateral` to its documented flow end to end:
