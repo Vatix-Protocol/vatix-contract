@@ -542,6 +542,19 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_payout_non_negative_ok() {
+        assert_eq!(validate_payout(0), Ok(()));
+        assert_eq!(validate_payout(1), Ok(()));
+        assert_eq!(validate_payout(i128::MAX), Ok(()));
+    }
+
+    #[test]
+    fn test_validate_payout_negative_err() {
+        assert_eq!(validate_payout(-1), Err(ContractError::InvalidQuantity));
+        assert_eq!(validate_payout(i128::MIN), Err(ContractError::InvalidQuantity));
+    }
+
+    #[test]
     fn test_validate_settlement_not_resolved() {
         let env = Env::default();
         let market = create_test_market(&env, MarketStatus::Active, None);
@@ -559,6 +572,144 @@ mod tests {
 
         let result = validate_settlement_eligibility(&pos, &market);
         assert_eq!(result, Err(ContractError::PositionAlreadySettled));
+    }
+
+    /// #1363: `settle_position` must load the market and the user's position,
+    /// validate eligibility, compute the payout, mark the position settled via
+    /// `execute_settlement` (emitting `PositionSettled`), persist the updated
+    /// position, and transfer the payout in collateral (SAC) tokens to the
+    /// user. Fails if any of those steps is removed.
+    #[test]
+    fn test_settle_position_documented_behavior() {
+        use soroban_sdk::token::{StellarAssetClient, TokenClient};
+        use soroban_sdk::Symbol;
+
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let contract_id = env.register(crate::MarketContract, ());
+        let admin = Address::generate(&env);
+        env.as_contract(&contract_id, || {
+            storage::set_admin(&env, &admin);
+            storage::set_version(&env);
+        });
+
+        let token_admin = Address::generate(&env);
+        let token = env.register_stellar_asset_contract_v2(token_admin);
+        let collateral_token = token.address();
+        let sac = StellarAssetClient::new(&env, &collateral_token);
+
+        let user = Address::generate(&env);
+        let market_id = 1u32;
+        let yes_shares = 100i128;
+        let no_shares = 30i128;
+
+        // Market resolved YES, and the user's unsettled position.
+        let mut market = create_test_market(&env, MarketStatus::Resolved, Some(true));
+        market.id = market_id;
+        market.collateral_token = collateral_token.clone();
+        let mut position = create_test_position(&env, yes_shares, no_shares, false);
+        position.market_id = market_id;
+        position.user = user.clone();
+
+        env.as_contract(&contract_id, || {
+            storage::set_market(&env, market_id, &market).unwrap();
+            storage::set_position(&env, market_id, &user, &position).unwrap();
+        });
+
+        // Fund the contract so it can pay the payout out.
+        sac.mint(&contract_id, &(yes_shares + no_shares));
+
+        env.events().all(); // clear setup events
+
+        let payout = env.as_contract(&contract_id, || {
+            settle_position(&env, &user, market_id)
+        });
+        assert_eq!(payout, Ok(yes_shares));
+
+        // Payout transferred in collateral SAC tokens to the user.
+        let token_client = TokenClient::new(&env, &collateral_token);
+        assert_eq!(token_client.balance(&user), yes_shares);
+        assert_eq!(
+            token_client.balance(&contract_id),
+            no_shares,
+            "contract must only transfer the payout"
+        );
+
+        // Updated position persisted with is_settled set.
+        let stored = env
+            .as_contract(&contract_id, || {
+                storage::get_position(&env, market_id, &user)
+            })
+            .unwrap()
+            .unwrap();
+        assert!(stored.is_settled);
+
+        // PositionSettled emitted.
+        let events = env.events().all();
+        let settled_sym = Symbol::new(&env, "position_settled_event");
+        assert!(
+            events.iter().any(|e| e
+                .1
+                .iter()
+                .any(|t| Symbol::try_from_val(&env, &t).map(|s| s == settled_sym).unwrap_or(false))),
+            "PositionSettled event must be emitted"
+        );
+    }
+
+    /// #1363: the documented failure path — a market that has not been
+    /// resolved must be rejected with `MarketNotResolved`, and no payout is
+    /// transferred.
+    #[test]
+    fn test_settle_position_unresolved_market_fails() {
+        use soroban_sdk::token::{StellarAssetClient, TokenClient};
+
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let contract_id = env.register(crate::MarketContract, ());
+        let admin = Address::generate(&env);
+        env.as_contract(&contract_id, || {
+            storage::set_admin(&env, &admin);
+            storage::set_version(&env);
+        });
+
+        let token_admin = Address::generate(&env);
+        let token = env.register_stellar_asset_contract_v2(token_admin);
+        let collateral_token = token.address();
+        let sac = StellarAssetClient::new(&env, &collateral_token);
+
+        let user = Address::generate(&env);
+        let market_id = 1u32;
+
+        let mut market = create_test_market(&env, MarketStatus::Active, None);
+        market.id = market_id;
+        market.collateral_token = collateral_token.clone();
+        let mut position = create_test_position(&env, 100, 0, false);
+        position.market_id = market_id;
+        position.user = user.clone();
+
+        env.as_contract(&contract_id, || {
+            storage::set_market(&env, market_id, &market).unwrap();
+            storage::set_position(&env, market_id, &user, &position).unwrap();
+        });
+        sac.mint(&contract_id, &100);
+
+        let result = env.as_contract(&contract_id, || {
+            settle_position(&env, &user, market_id)
+        });
+        assert_eq!(result, Err(ContractError::MarketNotResolved));
+
+        // No payout transferred and position left unsettled.
+        let token_client = TokenClient::new(&env, &collateral_token);
+        assert_eq!(token_client.balance(&user), 0);
+        let stored = env
+            .as_contract(&contract_id, || {
+                storage::get_position(&env, market_id, &user)
+            })
+            .unwrap()
+            .unwrap();
+        assert!(!stored.is_settled);
     }
 
     #[test]
@@ -1224,6 +1375,29 @@ mod tests {
         (env, contract_id, market_id, collateral_token)
     }
 
+    /// #1422: `setup_resolved_market` must return a usable env, contract id,
+    /// market id and collateral token, with the market resolved YES.
+    #[test]
+    fn test_setup_resolved_market_returns_resolved_yes_market() {
+        let (env, contract_id, market_id, collateral_token) = setup_resolved_market();
+
+        // The returned contract id hosts the market contract.
+        let client = crate::MarketContractClient::new(&env, &contract_id);
+        assert_eq!(client.get_market_id(), market_id);
+
+        // The returned collateral token is a live Stellar asset contract.
+        let token_client = soroban_sdk::token::TokenClient::new(&env, &collateral_token);
+        assert_eq!(token_client.decimals(), 7);
+
+        // The market is resolved YES.
+        let market = env
+            .as_contract(&contract_id, || storage::get_market(&env, market_id))
+            .expect("version check failed")
+            .expect("market should exist");
+        assert_eq!(market.status, MarketStatus::Resolved);
+        assert_eq!(market.result, Some(true));
+    }
+
     #[test]
     fn test_batch_settle_rejects_unresolved_market() {
         use crate::MarketContract;
@@ -1787,5 +1961,73 @@ mod tests {
             env.as_contract(&contract_id, || batch_settle_positions(&env, 12345, oversized)),
             Err(ContractError::BatchTooLarge),
         );
+    }
+
+    /// #1421: `burn_settled_outcome_tokens` must burn BOTH the YES and NO
+    /// sides of a settled position when an outcome-token contract is wired up,
+    /// and must be a no-op when no outcome-token contract is registered.
+    #[test]
+    fn test_burn_settled_outcome_tokens_burns_both_sides() {
+        use vatix_outcome_token_contract::{OutcomeTokenContract, OutcomeTokenContractClient};
+
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let contract_id = env.register(crate::MarketContract, ());
+        let admin = Address::generate(&env);
+        env.as_contract(&contract_id, || {
+            storage::set_admin(&env, &admin);
+            storage::set_version(&env);
+        });
+
+        let ot_contract_id = env.register(OutcomeTokenContract, ());
+        let ot_client = OutcomeTokenContractClient::new(&env, &ot_contract_id);
+        ot_client.initialize(
+            &admin,
+            &contract_id,
+            &String::from_str(&env, "Vatix Outcome Token"),
+            &String::from_str(&env, "VOT"),
+        );
+
+        let market_id: u32 = 1;
+        let user = Address::generate(&env);
+        let yes_shares: i128 = 100;
+        let no_shares: i128 = 40;
+
+        // Seed both sides of the position's outcome-token balances.
+        env.as_contract(&contract_id, || {
+            ot_client.mint(&market_id, &user, &TokenKind::Yes, &yes_shares);
+            ot_client.mint(&market_id, &user, &TokenKind::No, &no_shares);
+        });
+        assert_eq!(ot_client.balance(&market_id, &user, &TokenKind::Yes), yes_shares);
+        assert_eq!(ot_client.balance(&market_id, &user, &TokenKind::No), no_shares);
+
+        let position = Position {
+            market_id,
+            user: user.clone(),
+            yes_shares,
+            no_shares,
+            locked_collateral: yes_shares + no_shares,
+            total_deposited: yes_shares + no_shares,
+            is_settled: true,
+        };
+
+        // No outcome-token contract wired up yet: the burn is a no-op and the
+        // balances are untouched.
+        env.as_contract(&contract_id, || {
+            burn_settled_outcome_tokens(&env, market_id, &user, &position);
+        });
+        assert_eq!(ot_client.balance(&market_id, &user, &TokenKind::Yes), yes_shares);
+        assert_eq!(ot_client.balance(&market_id, &user, &TokenKind::No), no_shares);
+
+        // Wire up the outcome-token contract: both sides must be burned to zero.
+        env.as_contract(&contract_id, || {
+            storage::set_outcome_token_contract(&env, &ot_contract_id);
+            burn_settled_outcome_tokens(&env, market_id, &user, &position);
+        });
+        assert_eq!(ot_client.balance(&market_id, &user, &TokenKind::Yes), 0);
+        assert_eq!(ot_client.balance(&market_id, &user, &TokenKind::No), 0);
+        assert_eq!(ot_client.total_supply(&market_id, &TokenKind::Yes), 0);
+        assert_eq!(ot_client.total_supply(&market_id, &TokenKind::No), 0);
     }
 }

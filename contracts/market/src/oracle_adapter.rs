@@ -501,7 +501,7 @@ mod tests {
 
     // ---- MockPyth call-ordering regression tests ----
 
-    /// #1200: `MockPyth::get_price` is documented to panic when reached
+    /// #1200 / #1419: `MockPyth::get_price` is documented to panic when reached
     /// before `update_price_feeds` — the real Pyth receiver only has a
     /// verified price to serve once the VAA has been submitted, so a first
     /// call to `get_price` would mean `PythAdapter` skipped the update step

@@ -1230,36 +1230,34 @@ mod test {
         assert_eq!(err, crate::error::ContractError::OracleMessageExpired);
     }
 
-    /// An oracle message whose `expires_at` is already in the past must be
-    /// rejected with `OracleMessageExpired` (#24) — the documented expiry
-    /// rejection behavior of `resolve_market`.
+    /// The expiry check must fire before signature verification: when the
+    /// message is both expired and carries a bad signature, the error must be
+    /// `OracleMessageExpired` and never `InvalidSignature`.
     #[test]
-    fn resolve_market_rejects_expired_oracle_message_documented_behavior() {
-        let (env, admin, client, contract_id) = create_test_contract();
+    fn resolve_market_expiry_error_wins_over_invalid_signature() {
+        let (env, admin, client, _contract_id) = create_test_contract();
 
-        let question = String::from_str(&env, "Documented expiry rejection test");
+        let question = String::from_str(&env, "Expiry before signature test");
         let end_time = env.ledger().timestamp() + 86_400;
-        let market_id = 1u32;
-        let outcome = true;
-        let (oracle_pubkey, signature) = generate_test_keypair_and_sign(&env, market_id, outcome);
 
         client.initialize_market(
             &admin,
             &question,
             &end_time,
-            &oracle_pubkey,
+            &BytesN::from_array(&env, &[1u8; 32]),
             &Address::generate(&env),
             &None,
         );
 
-        // expires_at is strictly in the past relative to the ledger timestamp.
-        let expires_at: u64 = env.ledger().timestamp() + 60;
-        env.ledger().set_timestamp(expires_at + 1);
+        // Expired deadline AND a signature that cannot verify for this market.
+        let expires_at: u64 = env.ledger().timestamp() + 10;
+        env.ledger().set_timestamp(expires_at + 100);
 
         let resolver = Address::generate(&env);
         let market_id_str = String::from_str(&env, "1");
+        let bad_sig = BytesN::from_array(&env, &[0u8; 64]);
         let err = client
-            .try_resolve_market(&resolver, &market_id_str, &outcome, &signature, &expires_at)
+            .try_resolve_market(&resolver, &market_id_str, &true, &bad_sig, &expires_at)
             .unwrap_err()
             .unwrap();
 
@@ -1267,6 +1265,11 @@ mod test {
             err,
             crate::error::ContractError::OracleMessageExpired,
             "oracle message with expires_at in the past must be rejected with OracleMessageExpired (#24)"
+        );
+        assert_ne!(
+            err,
+            crate::error::ContractError::InvalidSignature,
+            "expired message must not surface InvalidSignature"
         );
 
         // The rejected call must not resolve the market.

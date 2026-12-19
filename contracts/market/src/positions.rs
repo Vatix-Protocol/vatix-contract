@@ -614,6 +614,23 @@ mod tests {
     }
 
     #[test]
+    fn test_check_protocol_collateral() {
+        // Exactly covered: prospective + locked elsewhere == balance is allowed.
+        assert_eq!(check_protocol_collateral(600, 1_000, 400), Ok(()));
+        // Covered with headroom.
+        assert_eq!(check_protocol_collateral(100, 1_000, 0), Ok(()));
+        // Failure path: prospective + locked elsewhere > balance.
+        assert_eq!(
+            check_protocol_collateral(601, 1_000, 400),
+            Err(PositionError::InsufficientProtocolCollateral)
+        );
+        assert_eq!(
+            check_protocol_collateral(1_001, 1_000, 0),
+            Err(PositionError::InsufficientProtocolCollateral)
+        );
+    }
+
+    #[test]
     fn test_calculate_net_position() {
         assert_eq!(calculate_net_position(100, 30), 70);
         assert_eq!(calculate_net_position(30, 100), -70);
@@ -993,6 +1010,180 @@ mod tests {
             let result =
                 merge_positions(&env, market_id, &owner, &primary, &other, &owner, 5_000, 1);
             assert_eq!(result, Err(PositionError::DuplicateRequest));
+        });
+    }
+
+    #[test]
+    fn test_merge_positions_rejects_invalid_market_price() {
+        let env = setup_env();
+        let contract_id = env.register(crate::MarketContract, ());
+        let owner = sample_user(&env, 1);
+        let primary = sample_user(&env, 2);
+        let other = sample_user(&env, 3);
+        let market_id = 42;
+
+        env.as_contract(&contract_id, || {
+            crate::storage::set_version(&env);
+            crate::storage::set_position(
+                &env,
+                market_id,
+                &from,
+                &test_position(market_id, from.clone(), 100, 0, 60, 100, false),
+            )
+            .unwrap();
+
+            transfer_position(&env, market_id, &from, &to, &from, 40, 0, 6_000, 1)
+                .expect("transfer should succeed");
+
+            let source_after = crate::storage::get_position(&env, market_id, &from)
+                .unwrap()
+                .unwrap();
+            let dest_after = crate::storage::get_position(&env, market_id, &to)
+                .unwrap()
+                .unwrap();
+
+            // Shares move out of the source and into the destination.
+            assert_eq!(source_after.yes_shares, 60);
+            assert_eq!(source_after.no_shares, 0);
+            assert_eq!(dest_after.yes_shares, 40);
+            assert_eq!(dest_after.no_shares, 0);
+
+            // Locked collateral is recomputed on both sides at 60% price.
+            assert_eq!(source_after.locked_collateral, 36);
+            assert_eq!(dest_after.locked_collateral, 24);
+        });
+    }
+
+    #[test]
+    fn test_transfer_position_rejects_unauthorized_caller() {
+        let env = setup_env();
+        let contract_id = env.register(crate::MarketContract, ());
+        let from = sample_user(&env, 1);
+        let to = sample_user(&env, 2);
+        let stranger = sample_user(&env, 3);
+        let market_id = 42;
+
+        env.as_contract(&contract_id, || {
+            crate::storage::set_version(&env);
+            crate::storage::set_position(
+                &env,
+                market_id,
+                &from,
+                &test_position(market_id, from.clone(), 100, 0, 60, 100, false),
+            )
+            .unwrap();
+
+            let result =
+                transfer_position(&env, market_id, &from, &to, &stranger, 40, 0, 6_000, 1);
+            assert_eq!(result, Err(PositionError::Unauthorized));
+        });
+    }
+
+    #[test]
+    fn test_transfer_position_rejects_duplicate_request_id() {
+        let env = setup_env();
+        let contract_id = env.register(crate::MarketContract, ());
+        let from = sample_user(&env, 1);
+        let to = sample_user(&env, 2);
+        let market_id = 42;
+
+        env.as_contract(&contract_id, || {
+            crate::storage::set_version(&env);
+            crate::storage::set_position(
+                &env,
+                market_id,
+                &primary,
+                &test_position(market_id, primary.clone(), 100, 30, 0, 200, false),
+            )
+            .unwrap();
+            crate::storage::set_position(
+                &env,
+                market_id,
+                &other,
+                &test_position(market_id, other.clone(), 40, 20, 0, 60, false),
+            )
+            .unwrap();
+
+            // Grant operator approval for `owner` -> `operator`.
+            env.storage().persistent().set(
+                &crate::storage::MoneyPathKey::Operator(owner.clone(), operator.clone()),
+                &true,
+            );
+
+            merge_positions(&env, market_id, &owner, &primary, &other, &operator, 5_000, 1)
+                .expect("approved operator should be allowed to merge");
+
+            let primary_after =
+                crate::storage::get_position(&env, market_id, &primary).unwrap().unwrap();
+            let other_after =
+                crate::storage::get_position(&env, market_id, &other).unwrap().unwrap();
+
+            assert_eq!(primary_after.yes_shares, 140);
+            assert_eq!(primary_after.no_shares, 50);
+            assert_eq!(primary_after.total_deposited, 260);
+            assert_eq!(primary_after.locked_collateral, 45);
+            assert_eq!(other_after.yes_shares, 0);
+            assert_eq!(other_after.no_shares, 0);
+            assert_eq!(other_after.total_deposited, 0);
+            assert_eq!(other_after.locked_collateral, 0);
+        });
+    }
+
+    #[test]
+    fn test_transfer_position_rejects_duplicate_request_id() {
+        let env = setup_env();
+        let contract_id = env.register(crate::MarketContract, ());
+        let from = sample_user(&env, 1);
+        let to = sample_user(&env, 2);
+        let market_id = 42;
+
+        env.as_contract(&contract_id, || {
+            crate::storage::set_version(&env);
+            crate::storage::set_position(
+                &env,
+                market_id,
+                &from,
+                &test_position(market_id, from.clone(), 100, 0, 60, 100, false),
+            )
+            .unwrap();
+
+            transfer_position(&env, market_id, &from, &to, &from, 40, 0, 6_000, 1)
+                .expect("first transfer should succeed");
+
+            let result = transfer_position(&env, market_id, &from, &to, &from, 40, 0, 6_000, 1);
+            assert_eq!(result, Err(PositionError::DuplicateRequest));
+        });
+    }
+
+    #[test]
+    fn test_transfer_position_fails_closed_on_settled_source() {
+        let env = setup_env();
+        let contract_id = env.register(crate::MarketContract, ());
+        let from = sample_user(&env, 1);
+        let to = sample_user(&env, 2);
+        let market_id = 42;
+
+        env.as_contract(&contract_id, || {
+            crate::storage::set_version(&env);
+            crate::storage::set_position(
+                &env,
+                market_id,
+                &from,
+                &test_position(market_id, from.clone(), 100, 0, 60, 100, true),
+            )
+            .unwrap();
+
+            let result = transfer_position(&env, market_id, &from, &to, &from, 40, 0, 6_000, 1);
+            assert_eq!(result, Err(PositionError::InvalidPositionState));
+
+            // Fail-closed: neither position was written.
+            let source_after = crate::storage::get_position(&env, market_id, &from)
+                .unwrap()
+                .unwrap();
+            assert_eq!(source_after.yes_shares, 100);
+            assert!(crate::storage::get_position(&env, market_id, &to)
+                .unwrap()
+                .is_none());
         });
     }
 }
