@@ -522,6 +522,17 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_collateral_token_rejects_user_account() {
+        let env = soroban_sdk::Env::default();
+        let user_account = Address::generate(&env);
+        assert!(user_account.executable().is_none());
+        assert_eq!(
+            validate_collateral_token(&user_account),
+            Err(ContractError::InvalidToken)
+        );
+    }
+
+    #[test]
     fn test_market_creation_rejects_non_sac_collateral_token() {
         let env = soroban_sdk::Env::default();
         let question = String::from_str(&env, "Valid question?");
