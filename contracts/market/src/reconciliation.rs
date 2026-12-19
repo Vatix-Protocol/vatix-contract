@@ -594,4 +594,79 @@ mod tests {
         })
         .is_none());
     }
+
+    /// Issue #1384: `reconcile_position_tokens` is documented to (a) mint/burn
+    /// `OutcomeToken` balances so they match the stored `Position` (the source
+    /// of truth), and (b) reject a replayed/concurrent `correlation_id` with
+    /// `ContractError::ReconciliationAlreadyApplied` *before* touching any
+    /// token balance. This test pins both halves of that contract.
+    #[test]
+    fn test_reconcile_position_tokens_matches_position_and_rejects_replayed_correlation_id() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(crate::MarketContract, ());
+        let admin = <Address as TestAddress>::generate(&env);
+        let user = <Address as TestAddress>::generate(&env);
+        let market_id = 3u32;
+        let correlation_id = BytesN::from_array(&env, &[31u8; 32]);
+
+        let ot_client = setup_outcome_token(&env, &contract_id, &admin);
+        env.as_contract(&contract_id, || {
+            // Stored Position is the source of truth: 100 yes / 50 no shares.
+            let mut position = Position::new_empty(market_id, user.clone());
+            position.yes_shares = 100;
+            position.no_shares = 50;
+            storage::set_position(&env, market_id, &user, &position).unwrap();
+        });
+        // Token ledger diverges in both directions: yes is under-minted (must
+        // be minted up) and no is over-minted (must be burned down).
+        ot_client.mint(&market_id, &user, &OutcomeTokenKind::Yes, &40);
+        ot_client.mint(&market_id, &user, &OutcomeTokenKind::No, &90);
+
+        let repaired = env.as_contract(&contract_id, || {
+            assert!(
+                !get_position_token_parity(&env, market_id, &user)
+                    .unwrap()
+                    .is_matched,
+                "divergent pair must report is_matched == false before repair"
+            );
+            reconcile_position_tokens(&env, &admin, market_id, &user, &correlation_id).unwrap()
+        });
+        assert!(repaired.is_matched);
+        assert_eq!(repaired.yes_token_balance, 100);
+        assert_eq!(repaired.no_token_balance, 50);
+        assert_eq!(
+            ot_client.balance(&market_id, &user, &OutcomeTokenKind::Yes),
+            100,
+            "reconcile must mint yes tokens up to the stored Position"
+        );
+        assert_eq!(
+            ot_client.balance(&market_id, &user, &OutcomeTokenKind::No),
+            50,
+            "reconcile must burn no tokens down to the stored Position"
+        );
+
+        // Force divergence again, then replay the same correlation_id: the
+        // replay must fail closed with ReconciliationAlreadyApplied and leave
+        // both token balances untouched.
+        ot_client.burn(&market_id, &user, &OutcomeTokenKind::Yes, &100);
+        ot_client.burn(&market_id, &user, &OutcomeTokenKind::No, &50);
+        let yes_before = ot_client.balance(&market_id, &user, &OutcomeTokenKind::Yes);
+        let no_before = ot_client.balance(&market_id, &user, &OutcomeTokenKind::No);
+
+        let err = env.as_contract(&contract_id, || {
+            reconcile_position_tokens(&env, &admin, market_id, &user, &correlation_id).unwrap_err()
+        });
+        assert_eq!(err, ContractError::ReconciliationAlreadyApplied);
+        assert_eq!(
+            ot_client.balance(&market_id, &user, &OutcomeTokenKind::Yes),
+            yes_before,
+            "replayed correlation_id must not mint/burn yes tokens"
+        );
+        assert_eq!(
+            ot_client.balance(&market_id, &user, &OutcomeTokenKind::No),
+            no_before,
+            "replayed correlation_id must not mint/burn no tokens"
+        );
+    }
 }
