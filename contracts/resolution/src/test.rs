@@ -1499,6 +1499,76 @@ fn propose_v2_rejects_invalid_signature() {
     assert_eq!(err, ContractError::Unauthorized);
 }
 
+/// `propose_v2` must verify through the market contract's
+/// `verify_signature_v2` (bound to the network passphrase hash and resolution
+/// epoch, with its own `valid_until` expiry) and never fall back to the legacy
+/// V1 `verify_signature` (#1411).
+#[test]
+fn propose_v2_uses_verify_signature_v2_not_legacy_verify_signature() {
+    let env = Env::default();
+    let (client, _, market_contract, token) = setup(&env);
+    set_time(&env, 1_000);
+
+    // Disable V1 on the market: a `propose_v2` that still routed through the
+    // legacy `verify_signature` entrypoint would now fail.
+    MockMarketClient::new(&env, &market_contract).set_v1_disabled(&true);
+
+    let proposer = Address::generate(&env);
+    fund(&env, &token, &proposer, BOND);
+    let window = MIN_WINDOW;
+    let valid_until = env.ledger().timestamp() + window + 7_200;
+    let passphrase_hash = BytesN::from_array(&env, &[5u8; 32]);
+    let candidate_id = client.propose_v2(
+        &proposer,
+        &21u32,
+        &true,
+        &signature(&env),
+        &valid_until,
+        &3u32,
+        &passphrase_hash,
+        &evidence(&env),
+        &window,
+        &BOND,
+    );
+
+    let candidate = client.get_candidate(&candidate_id).unwrap();
+    assert_eq!(candidate.epoch, 3u32);
+    assert_eq!(candidate.passphrase_hash, Some(passphrase_hash));
+    assert_eq!(candidate.signature_expiry, valid_until);
+}
+
+/// Failure path of the V2 verification: `propose_v2` must surface the market's
+/// `verify_signature_v2` rejection (reserved all-zero signature) and must not
+/// create a candidate (#1411).
+#[test]
+fn propose_v2_fails_when_verify_signature_v2_rejects() {
+    let env = Env::default();
+    let (client, _, market_contract, token) = setup(&env);
+    set_time(&env, 1_000);
+    MockMarketClient::new(&env, &market_contract).set_v1_disabled(&true);
+
+    let proposer = Address::generate(&env);
+    fund(&env, &token, &proposer, BOND);
+    let bad_sig = BytesN::from_array(&env, &[0u8; 64]);
+    let err = client
+        .try_propose_v2(
+            &proposer,
+            &22u32,
+            &true,
+            &bad_sig,
+            &(env.ledger().timestamp() + 600),
+            &1u32,
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &evidence(&env),
+            &MIN_WINDOW,
+            &BOND,
+        )
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::Unauthorized);
+    assert_eq!(client.get_candidate_id_for_market(&22u32), None);
+}
+
 /// A candidate proposed via `propose_v2` must not be re-signable through the
 /// V1-only `appeal` path — that would silently downgrade a V2-verified
 /// candidate (still carrying its original `passphrase_hash`) to a
