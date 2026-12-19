@@ -532,6 +532,51 @@ fn finalize_calls_resolve_market_on_market_contract() {
     assert!(candidate.finalized_at.is_some());
 }
 
+/// #1412: `finalize` marks an unchallenged candidate `Finalized` once the
+/// challenge window closes and immediately invokes `resolve_market` on the
+/// registered market contract with the finalized outcome.
+#[test]
+fn finalize_marks_finalized_and_invokes_resolve_market() {
+    let env = Env::default();
+    let (client, _, market_contract, token) = setup(&env);
+
+    set_time(&env, 1_000);
+    let proposer = Address::generate(&env);
+    fund(&env, &token, &proposer, 10_000_000i128);
+    let candidate_id = client.propose(
+        &proposer,
+        &7,
+        &true,
+        &signature(&env),
+        &(env.ledger().timestamp() + 7_200),
+        &evidence(&env),
+        &60,
+        &10_000_000i128,
+    );
+
+    // Before the window closes, finalize is rejected and no callback fires.
+    let finalizer = Address::generate(&env);
+    assert_eq!(
+        client.try_finalize(&finalizer, &candidate_id),
+        Err(Ok(ContractError::ChallengeWindowOpen))
+    );
+    let market = MockMarketClient::new(&env, &market_contract);
+    assert!(market.get_last_resolved().is_none());
+
+    set_time(&env, 1_061);
+    let candidate = client.finalize(&finalizer, &candidate_id);
+    assert_eq!(candidate.status, CandidateStatus::Finalized);
+    assert_eq!(candidate.finalized_at, Some(1_061));
+
+    // The market contract was called immediately with the finalized outcome.
+    let resolved = market
+        .get_last_resolved()
+        .expect("finalize must invoke resolve_market on the market contract");
+    assert_eq!(resolved.market_id, String::from_str(&env, "7"));
+    assert_eq!(resolved.outcome, true);
+    assert_eq!(resolved.is_v2, false);
+}
+
 /// Test that proposal with valid signature is accepted via market contract delegation.
 ///
 /// Verifies that the resolution contract correctly delegates signature verification
