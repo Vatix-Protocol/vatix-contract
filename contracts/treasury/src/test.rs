@@ -672,3 +672,40 @@ fn set_market_contract_registers_market_for_admin_and_rejects_non_admin() {
     assert_eq!(occurrences, 1);
     assert_eq!(markets.len(), 2);
 }
+
+// ── Issue #1400: pause blocks collect_fee and withdraw_fees ──────────────────
+
+/// `pause` is documented to block both `collect_fee` and `withdraw_fees` with
+/// `ContractPaused` until `unpause` is called; neither call mutates state.
+#[test]
+fn pause_blocks_collect_fee_and_withdraw_fees() {
+    let s = setup();
+    let funded = 1_000i128;
+    fund_treasury_via_fee(&s, funded);
+
+    s.client.pause(&s.admin);
+
+    let recipient = Address::generate(&s.env);
+    let err = s
+        .client
+        .try_collect_fee(&s.market, &s.token, &1u32, &500i128)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, TreasuryError::ContractPaused);
+
+    let err = s
+        .client
+        .try_withdraw_fees(&s.admin, &s.token, &recipient, &100i128)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, TreasuryError::ContractPaused);
+
+    // Neither rejected call moved any tokens or changed the stored balance.
+    assert_eq!(s.client.token_balance(&s.token), funded);
+    assert_eq!(balance(&s.env, &s.token, &recipient), 0);
+
+    // Unpausing restores normal operation.
+    s.client.unpause(&s.admin);
+    s.client.collect_fee(&s.market, &s.token, &1u32, &500i128);
+    assert_eq!(s.client.token_balance(&s.token), funded + 500i128);
+}
