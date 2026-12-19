@@ -1376,20 +1376,22 @@ fn propose_rejects_when_market_has_disabled_v1() {
 
     let proposer = Address::generate(&env);
     fund(&env, &token, &proposer, BOND);
-    let err = client
-        .try_propose(
-            &proposer,
-            &1u32,
-            &true,
-            &signature(&env),
-            &(env.ledger().timestamp() + 60),
-            &evidence(&env),
-            &60,
-            &BOND,
-        )
-        .unwrap_err()
-        .unwrap();
-    assert_eq!(err, ContractError::Unauthorized);
+    let expiry = env.ledger().timestamp() + MIN_WINDOW + 3_600;
+    let result = client.try_propose(
+        &proposer,
+        &1u32,
+        &true,
+        &signature(&env),
+        &expiry,
+        &evidence(&env),
+        &MIN_WINDOW,
+        &BOND,
+    );
+    assert_eq!(
+        result,
+        Err(Ok(ContractError::Unauthorized)),
+        "propose must fail closed with Unauthorized when the market has disabled V1 signatures"
+    );
     // No candidate should have been recorded for the market.
     assert!(client.get_candidate_id_for_market(&1u32).is_none());
 }
