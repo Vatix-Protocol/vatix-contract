@@ -564,3 +564,28 @@ fn withdraw_fees_rejects_non_admin_invalid_amount_and_overdraw_without_changing_
         assert_eq!(balance(&s.env, &s.token, &recipient), 0);
     }
 }
+
+// ── Issue #1392: get_authorized_markets documented behavior ──────────────────
+
+/// `storage::get_authorized_markets` returns the full list of markets
+/// authorized to call `collect_fee`, and an empty list (rather than erroring)
+/// when nothing has been registered yet.
+#[test]
+fn get_authorized_markets_returns_full_list_and_empty_when_unregistered() {
+    let env = Env::default();
+
+    // Nothing registered yet: empty list, no error.
+    let empty = crate::storage::get_authorized_markets(&env);
+    assert_eq!(empty.len(), 0);
+
+    // After registration: the full list is returned, in order.
+    let first = Address::generate(&env);
+    let second = Address::generate(&env);
+    let markets: Vec<Address> = soroban_sdk::vec![&env, first.clone(), second.clone()];
+    crate::storage::set_authorized_markets(&env, &markets);
+
+    let stored = crate::storage::get_authorized_markets(&env);
+    assert_eq!(stored.len(), 2);
+    assert_eq!(stored.get(0).unwrap(), first);
+    assert_eq!(stored.get(1).unwrap(), second);
+}
