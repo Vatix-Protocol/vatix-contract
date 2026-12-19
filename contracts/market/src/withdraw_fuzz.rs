@@ -674,6 +674,22 @@ mod fee_rounding_invariants {
                 "expected fee_amount == amount at 10_000 bps, got fee={} amount={}", fee_amount, amount);
         }
 
+        /// #1446: focused regression for `prop_fee_rounding_max_bps_equals_amount`.
+        /// At the maximum fee rate (10_000 bps = 100%) the fee must equal the
+        /// amount exactly — no rounding loss at the boundary rate. Fails if
+        /// that documented behavior is removed from `calculate_fee`.
+        #[test]
+        fn prop_fee_rounding_max_bps_equals_amount_regression() {
+            for amount in [1i128, 2, 9_999, 10_000, 10_001, 123_456_789, 10_000_000_000] {
+                let fee_amount = validation::calculate_fee(amount, 10_000i128)
+                    .expect("calculate_fee must not error for valid inputs");
+                assert_eq!(
+                    fee_amount, amount,
+                    "expected fee_amount == amount at 10_000 bps, got fee={fee_amount} amount={amount}"
+                );
+            }
+        }
+
         /// At a zero fee rate, fee_amount must always be exactly zero
         /// regardless of amount (including near the amount ceiling).
         #[test]
