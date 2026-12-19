@@ -351,6 +351,22 @@ mod share_collateral_invariants {
                 "slack out of strategy range: slack={slack} locked={locked} deposited={deposited}");
         }
 
+        /// #1374: pin the documented behavior of
+        /// `prop_locked_never_exceeds_deposited` — `locked_collateral <=
+        /// total_deposited` always holds — by driving the same strategy and
+        /// asserting the invariant directly, so removing the assertion from
+        /// the property above fails this test.
+        #[test]
+        fn prop_locked_never_exceeds_deposited_documented_behavior(
+            (yes_shares, no_shares, price, deposited) in arb_valid_position()
+        ) {
+            let locked = positions::calculate_locked_collateral(yes_shares, no_shares, price);
+            prop_assert!(
+                locked <= deposited,
+                "locked={locked} > deposited={deposited} yes={yes_shares} no={no_shares} price={price}"
+            );
+        }
+
         /// Invariant: available = total_deposited - locked is always non-negative
         #[test]
         fn prop_available_non_negative(
