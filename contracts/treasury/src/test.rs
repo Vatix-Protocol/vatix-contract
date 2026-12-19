@@ -536,3 +536,42 @@ fn withdraw_fees_rejects_non_admin_invalid_amount_and_overdraw_without_changing_
         assert_eq!(balance(&s.env, &s.token, &recipient), 0);
     }
 }
+
+// ── Issue #1399: set_market_contract admin-only registration ─────────────────
+
+/// `set_market_contract` is documented as an admin-only update/registration of
+/// the authorized market contract address: the admin registers a new market
+/// (idempotently), while a non-admin caller is rejected with `Unauthorized`
+/// and the registry is left untouched.
+#[test]
+fn set_market_contract_registers_market_for_admin_and_rejects_non_admin() {
+    let s = setup();
+    let new_market = Address::generate(&s.env);
+    let attacker = Address::generate(&s.env);
+
+    // Non-admin callers are rejected and nothing is registered.
+    let err = s
+        .client
+        .try_set_market_contract(&attacker, &new_market)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, TreasuryError::Unauthorized);
+    assert!(!s.client.is_authorized_market(&new_market));
+    assert_eq!(s.client.list_markets().len(), 1);
+
+    // The admin registers the new market; it becomes authorized.
+    s.client.set_market_contract(&s.admin, &new_market);
+    assert!(s.client.is_authorized_market(&new_market));
+    let markets = s.client.list_markets();
+    assert!(markets.contains(&new_market));
+    // The market registered at `initialize` is untouched.
+    assert!(markets.contains(&s.market));
+    assert_eq!(markets.len(), 2);
+
+    // Re-registering the same market is idempotent.
+    s.client.set_market_contract(&s.admin, &new_market);
+    let markets = s.client.list_markets();
+    let occurrences = markets.iter().filter(|m| m == &new_market).count();
+    assert_eq!(occurrences, 1);
+    assert_eq!(markets.len(), 2);
+}
