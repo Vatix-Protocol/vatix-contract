@@ -1651,6 +1651,49 @@ mod tests {
         assert_eq!(canceled_at_val, canceled_at);
     }
 
+    /// #1430: `emit_market_canceled` must publish a `MarketCanceled` event with
+    /// `market_id` as a topic and `canceler` / `canceled_at` in the data map.
+    #[test]
+    fn test_emit_market_canceled_documented_behavior() {
+        let env = Env::default();
+        let contract_id = env.register(MarketContract, ());
+
+        let market_id = 42u32;
+        let canceler = Address::generate(&env);
+        let canceled_at = 1_700_000_123u64;
+
+        env.as_contract(&contract_id, || {
+            emit_market_canceled(&env, market_id, &canceler, canceled_at);
+        });
+
+        let events = env.events().all();
+        assert_eq!(events.len(), 1, "exactly one event published");
+
+        let event = events.first().unwrap();
+        let topics = &event.1;
+
+        let topic0: Symbol = topics.get(0).unwrap().into_val(&env);
+        assert_eq!(topic0, Symbol::new(&env, "market_canceled"));
+
+        let topic1: u32 = topics.get(1).unwrap().into_val(&env);
+        assert_eq!(topic1, EVENT_VERSION);
+
+        let topic2: u32 = topics.get(2).unwrap().into_val(&env);
+        assert_eq!(topic2, market_id, "market_id is a topic");
+
+        let data: Map<Symbol, Val> = event.2.try_into_val(&env).unwrap();
+        let canceler_val: Address = data
+            .get(Symbol::new(&env, "canceler"))
+            .unwrap()
+            .into_val(&env);
+        let canceled_at_val: u64 = data
+            .get(Symbol::new(&env, "canceled_at"))
+            .unwrap()
+            .into_val(&env);
+        assert_eq!(canceler_val, canceler);
+        assert_eq!(canceled_at_val, canceled_at);
+    }
+
     #[test]
     fn test_emit_market_voided() {
         let env = Env::default();
