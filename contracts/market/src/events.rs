@@ -1585,6 +1585,32 @@ mod tests {
     }
 
     #[test]
+    fn test_emit_oracle_adapters_enabled() {
+        let env = Env::default();
+        let contract_id = env.register(MarketContract, ());
+
+        env.as_contract(&contract_id, || {
+            emit_oracle_adapters_enabled(&env);
+        });
+
+        let events = env.events().all();
+        assert_eq!(events.len(), 1);
+
+        let event = events.first().unwrap();
+        let topics = &event.1;
+
+        let topic0: Symbol = topics.get(0).unwrap().into_val(&env);
+        assert_eq!(topic0, Symbol::new(&env, "oracle_adapters_enabled_event"));
+
+        let data: Map<Symbol, Val> = event.2.try_into_val(&env).unwrap();
+        let enabled_at_val: u64 = data
+            .get(Symbol::new(&env, "enabled_at"))
+            .unwrap()
+            .into_val(&env);
+        assert_eq!(enabled_at_val, env.ledger().timestamp());
+    }
+
+    #[test]
     fn test_emit_market_canceled() {
         let env = Env::default();
         let contract_id = env.register(MarketContract, ());
