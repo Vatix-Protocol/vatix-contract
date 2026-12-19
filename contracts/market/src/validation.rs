@@ -824,6 +824,29 @@ mod tests {
         );
     }
 
+    /// #1382: `validate_fee_waiver_account` must reject contract addresses and
+    /// the current admin, and accept an ordinary user account.
+    #[test]
+    fn test_validate_fee_waiver_account_documented_behavior() {
+        let env = soroban_sdk::Env::default();
+        let admin = Address::generate(&env);
+        let user = Address::generate(&env);
+        let contract_id = env.register(crate::MarketContract, ());
+
+        // Contract address is rejected.
+        assert_eq!(
+            validate_fee_waiver_account(&contract_id, &admin),
+            Err(ContractError::InvalidFeeWaiverAccount)
+        );
+        // Current admin is rejected (self-waiver).
+        assert_eq!(
+            validate_fee_waiver_account(&admin, &admin),
+            Err(ContractError::InvalidFeeWaiverAccount)
+        );
+        // A regular user account distinct from the admin is accepted.
+        assert!(validate_fee_waiver_account(&user, &admin).is_ok());
+    }
+
     #[test]
     fn test_require_initialized_when_has_admin() {
         let env = soroban_sdk::Env::default();
