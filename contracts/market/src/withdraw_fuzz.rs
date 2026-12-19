@@ -589,6 +589,48 @@ mod share_collateral_invariants {
             }
         }
     }
+
+    /// Focused regression for `prop_deposit_preserves_locked_invariant`:
+    /// after a successful deposit, `locked_collateral <= total_deposited`.
+    #[test]
+    fn regression_deposit_preserves_locked_invariant() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let user = Address::generate(&env);
+        let market_id = 1u32;
+        let token = env.register_stellar_asset_contract_v2(Address::generate(&env));
+        let collateral_token = token.address();
+        let contract_id = env.register(crate::MarketContract, ());
+
+        env.as_contract(&contract_id, || {
+            storage::set_version(&env);
+            storage::set_market(&env, market_id, &make_market(&env, market_id, &collateral_token))
+                .unwrap();
+            let _ = positions::update_position(&env, market_id, &user, 1000, 500, 5000);
+        });
+
+        let new_deposit = 5_000i128;
+        soroban_sdk::token::StellarAssetClient::new(&env, &collateral_token)
+            .mint(&user, &new_deposit);
+
+        env.as_contract(&contract_id, || {
+            crate::deposit::deposit_collateral(env.clone(), user.clone(), market_id, new_deposit)
+        })
+        .unwrap();
+
+        let position_after = env.as_contract(&contract_id, || {
+            storage::get_position(&env, market_id, &user)
+                .unwrap()
+                .expect("position exists")
+        });
+        assert!(
+            position_after.locked_collateral <= position_after.total_deposited,
+            "invariant broken: locked={} > total={}",
+            position_after.locked_collateral,
+            position_after.total_deposited
+        );
+    }
 }
 
 /// Withdrawal fee rounding invariants.
