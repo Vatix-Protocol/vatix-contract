@@ -1287,6 +1287,45 @@ mod deposit_withdraw_sequences {
         );
     }
 
+    /// Focused coverage for `prop_fee_on_top_boundary_is_exact` (#1378): pins
+    /// invariant 7's exact fee-on-top boundary — the largest fitting amount
+    /// succeeds and leaves only fee dust, and one stroop more fails closed
+    /// without mutating the position.
+    #[test]
+    fn fee_on_top_boundary_is_exact_documented_behavior() {
+        let mut runner = proptest::test_runner::TestRunner::deterministic();
+        let strategy = (arb_fee_bps(), 1i128..=1_000_000_000i128);
+
+        for _ in 0..32 {
+            let (fee_bps, deposit) = strategy.new_tree(&mut runner).unwrap().current();
+            let h = Harness::new(fee_bps, false, false);
+            h.client.deposit_collateral(&h.user, &h.market_id, &deposit);
+            h.skip_cooldown();
+
+            let max = h.max_withdrawable();
+            if max == 0 {
+                assert_eq!(h.try_withdraw(1), Err(ContractError::InsufficientCollateral));
+                continue;
+            }
+
+            // One stroop more than the largest fitting amount fails closed and
+            // leaves the position untouched.
+            let before = h.position();
+            assert_eq!(
+                h.try_withdraw(max + 1),
+                Err(ContractError::InsufficientCollateral)
+            );
+            assert_eq!(h.position(), before);
+
+            // The largest fitting amount succeeds and leaves only fee dust.
+            assert_eq!(h.try_withdraw(max), Ok(()));
+            let left = h.position().total_deposited;
+            assert_eq!(left, deposit - max - h.fee(max));
+            assert!(left >= 0);
+            assert!(left < h.fee(max) + 1);
+        }
+    }
+
     /// Focused coverage for `prop_deposit_withdraw_sequence_never_underflows`:
     /// drives the same random operation sequences through the same harness and
     /// asserts the documented invariants 6–10 after every operation, so the
