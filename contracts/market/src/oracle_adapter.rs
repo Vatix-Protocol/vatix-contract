@@ -683,6 +683,36 @@ mod tests {
         });
     }
 
+    /// #1418: `PythAdapter::verify_outcome` is documented to submit the VAA
+    /// via `update_price_feeds` *before* reading the verified price back via
+    /// `get_price`. Pin that documented behavior: the update step must have
+    /// run (and recorded the submitted VAA) by the time the price is read.
+    #[test]
+    fn pyth_verify_outcome_records_vaa_submission_before_reading_price() {
+        let env = Env::default();
+        let contract_id = setup_mock_pyth(&env);
+        let mock_client = MockPythClient::new(&env, &contract_id);
+        mock_client.set_price(&1_000);
+
+        let adapter = PythAdapter {
+            contract_id: contract_id.clone(),
+            price_feed_id: BytesN::from_array(&env, &[0u8; 32]),
+            resolution_price: 1_000,
+        };
+        let proof = vaa_bytes(&env);
+        assert_eq!(adapter.verify_outcome(&env, 1, true, &proof), Ok(()));
+
+        // The VAA-submission step ran exactly once and stored the proof.
+        assert_eq!(mock_client.update_count(), 1);
+        env.as_contract(&contract_id, || {
+            let submitted: Option<Bytes> = env
+                .storage()
+                .instance()
+                .get(&soroban_sdk::symbol_short!("vaa"));
+            assert_eq!(submitted, Some(proof));
+        });
+    }
+
     #[test]
     fn pyth_set_price_with_publish_time_controls_get_price() {
         let env = Env::default();
