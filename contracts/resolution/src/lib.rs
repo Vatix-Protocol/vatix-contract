@@ -1466,3 +1466,34 @@ fn settle_challengers_as_losers(
     }
     storage::clear_challengers(env, candidate_id);
 }
+
+#[cfg(test)]
+mod market_id_to_string_tests {
+    use super::market_id_to_string;
+    use soroban_sdk::{Env, String};
+
+    #[test]
+    fn formats_market_id_as_base_10_ascii() {
+        let env = Env::default();
+        assert_eq!(
+            market_id_to_string(&env, 0),
+            String::from_str(&env, "0")
+        );
+        assert_eq!(
+            market_id_to_string(&env, 7),
+            String::from_str(&env, "7")
+        );
+        assert_eq!(
+            market_id_to_string(&env, 42),
+            String::from_str(&env, "42")
+        );
+        assert_eq!(
+            market_id_to_string(&env, 1234567890),
+            String::from_str(&env, "1234567890")
+        );
+        assert_eq!(
+            market_id_to_string(&env, u32::MAX),
+            String::from_str(&env, "4294967295")
+        );
+    }
+}
