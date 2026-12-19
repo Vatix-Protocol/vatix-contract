@@ -505,6 +505,34 @@ fn withdraw_fees_rejects_amount_above_balance_with_insufficient_balance_error() 
     assert_eq!(balance(&s.env, &s.token, &recipient), 0);
 }
 
+/// The rejection must come from `withdraw_fees`'s own balance check, not from
+/// a panic inside `token::Client::transfer`. The treasury's real token balance
+/// is deliberately left at zero while the tracked balance is funded, so a
+/// transfer attempt would panic; the call must still return the typed error.
+#[test]
+fn withdraw_fees_insufficient_balance_is_checked_before_token_transfer() {
+    let s = setup();
+    let funded = 1_000i128;
+    // Bookkeeping only: no tokens are minted to the treasury, so any
+    // `token::Client::transfer` would panic on insufficient token balance.
+    s.client.collect_fee(&s.market, &s.token, &1u32, &funded);
+    assert_eq!(s.client.token_balance(&s.token), funded);
+    assert_eq!(balance(&s.env, &s.token, &s.treasury_id), 0);
+
+    let recipient = Address::generate(&s.env);
+    let err = s
+        .client
+        .try_withdraw_fees(&s.admin, &s.token, &recipient, &(funded + 1))
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, TreasuryError::InsufficientBalance);
+
+    // The rejected call neither decremented the tracked balance nor moved
+    // any tokens.
+    assert_eq!(s.client.token_balance(&s.token), funded);
+    assert_eq!(balance(&s.env, &s.token, &recipient), 0);
+}
+
 // ── Issue #1190: withdraw_fees rejects non-admin, bad amounts, overdraw ──
 
 /// A non-admin caller gets `Unauthorized`, a non-positive amount gets
