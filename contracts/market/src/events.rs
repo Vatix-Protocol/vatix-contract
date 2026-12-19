@@ -1662,6 +1662,47 @@ mod tests {
     }
 
     #[test]
+    fn test_emit_market_reopened() {
+        let env = Env::default();
+        let contract_id = env.register(MarketContract, ());
+
+        let market_id = 7u32;
+        let admin = Address::generate(&env);
+        let reopened_at = 1_700_000_000u64;
+
+        env.as_contract(&contract_id, || {
+            emit_market_reopened(&env, market_id, &admin, reopened_at);
+        });
+
+        let events = env.events().all();
+        assert_eq!(events.len(), 1);
+
+        let event = events.first().unwrap();
+        let topics = &event.1;
+
+        let topic0: Symbol = topics.get(0).unwrap().into_val(&env);
+        assert_eq!(topic0, Symbol::new(&env, "market_reopened"));
+
+        let topic1: u32 = topics.get(1).unwrap().into_val(&env);
+        assert_eq!(topic1, EVENT_VERSION);
+
+        let topic2: u32 = topics.get(2).unwrap().into_val(&env);
+        assert_eq!(topic2, market_id);
+
+        let data: Map<Symbol, Val> = event.2.try_into_val(&env).unwrap();
+        let admin_val: Address = data
+            .get(Symbol::new(&env, "admin"))
+            .unwrap()
+            .into_val(&env);
+        let reopened_at_val: u64 = data
+            .get(Symbol::new(&env, "reopened_at"))
+            .unwrap()
+            .into_val(&env);
+        assert_eq!(admin_val, admin);
+        assert_eq!(reopened_at_val, reopened_at);
+    }
+
+    #[test]
     fn test_emit_market_voided_is_distinct_from_market_canceled() {
         let env = Env::default();
         let contract_id = env.register(MarketContract, ());
