@@ -728,6 +728,56 @@ mod fee_rounding_invariants {
             }
         }
     }
+
+    /// #1445: pins the documented near-max behavior of
+    /// `prop_fee_rounding_near_max_amount`. Near the
+    /// `validate_amount_reasonable` ceiling (`i128::MAX / 2`) the product
+    /// `amount * fee_rate_bps` exceeds `i128::MAX` for any bps beyond single
+    /// digits, so `calculate_fee` must fail closed with `ArithmeticOverflow`
+    /// (via `checked_mul`) rather than panic or wrap; when the product fits,
+    /// the fee must floor-divide correctly.
+    #[test]
+    fn near_max_amount_fee_rounding_documented_behavior() {
+        let ceiling = validation::MAX_REASONABLE_AMOUNT;
+        let amounts = [
+            ceiling - 10_000_000_000i128,
+            ceiling - 1,
+            ceiling,
+        ];
+
+        for amount in amounts {
+            validation::validate_collateral_amount(amount)
+                .expect("amount must be within the validated reasonable range");
+
+            for fee_rate_bps in 0i128..=10_000i128 {
+                let result = validation::calculate_fee(amount, fee_rate_bps);
+
+                match amount.checked_mul(fee_rate_bps) {
+                    Some(product) => {
+                        let fee_amount = result.expect(
+                            "calculate_fee must succeed when amount * fee_rate_bps fits in i128",
+                        );
+                        assert!(
+                            fee_amount >= 0 && fee_amount <= amount,
+                            "fee_amount={fee_amount} out of [0, {amount}] at bps={fee_rate_bps}"
+                        );
+                        assert_eq!(
+                            fee_amount,
+                            product / 10_000,
+                            "expected floor division for amount={amount} bps={fee_rate_bps}"
+                        );
+                    }
+                    None => {
+                        assert_eq!(
+                            result,
+                            Err(ContractError::ArithmeticOverflow),
+                            "expected ArithmeticOverflow for amount={amount} bps={fee_rate_bps}, got {result:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// #897: random deposit/withdraw sequences through the real entrypoints.
