@@ -1264,13 +1264,18 @@ mod test {
         assert_eq!(
             err,
             crate::error::ContractError::OracleMessageExpired,
-            "expiry check must fire before signature verification"
+            "oracle message with expires_at in the past must be rejected with OracleMessageExpired (#24)"
         );
         assert_ne!(
             err,
             crate::error::ContractError::InvalidSignature,
             "expired message must not surface InvalidSignature"
         );
+
+        // The rejected call must not resolve the market.
+        let market = get_market_from_storage(&env, &contract_id, market_id);
+        assert_eq!(market.status, MarketStatus::Active);
+        assert_eq!(market.result, None);
     }
 
     /// Market must remain `Active` (no state mutation) when `resolve_market`
