@@ -532,6 +532,51 @@ fn finalize_calls_resolve_market_on_market_contract() {
     assert!(candidate.finalized_at.is_some());
 }
 
+/// #1412: `finalize` marks an unchallenged candidate `Finalized` once the
+/// challenge window closes and immediately invokes `resolve_market` on the
+/// registered market contract with the finalized outcome.
+#[test]
+fn finalize_marks_finalized_and_invokes_resolve_market() {
+    let env = Env::default();
+    let (client, _, market_contract, token) = setup(&env);
+
+    set_time(&env, 1_000);
+    let proposer = Address::generate(&env);
+    fund(&env, &token, &proposer, 10_000_000i128);
+    let candidate_id = client.propose(
+        &proposer,
+        &7,
+        &true,
+        &signature(&env),
+        &(env.ledger().timestamp() + 7_200),
+        &evidence(&env),
+        &60,
+        &10_000_000i128,
+    );
+
+    // Before the window closes, finalize is rejected and no callback fires.
+    let finalizer = Address::generate(&env);
+    assert_eq!(
+        client.try_finalize(&finalizer, &candidate_id),
+        Err(Ok(ContractError::ChallengeWindowOpen))
+    );
+    let market = MockMarketClient::new(&env, &market_contract);
+    assert!(market.get_last_resolved().is_none());
+
+    set_time(&env, 1_061);
+    let candidate = client.finalize(&finalizer, &candidate_id);
+    assert_eq!(candidate.status, CandidateStatus::Finalized);
+    assert_eq!(candidate.finalized_at, Some(1_061));
+
+    // The market contract was called immediately with the finalized outcome.
+    let resolved = market
+        .get_last_resolved()
+        .expect("finalize must invoke resolve_market on the market contract");
+    assert_eq!(resolved.market_id, String::from_str(&env, "7"));
+    assert_eq!(resolved.outcome, true);
+    assert_eq!(resolved.is_v2, false);
+}
+
 /// Test that proposal with valid signature is accepted via market contract delegation.
 ///
 /// Verifies that the resolution contract correctly delegates signature verification
@@ -1536,6 +1581,76 @@ fn propose_v2_rejects_invalid_signature() {
     assert_eq!(err, ContractError::Unauthorized);
 }
 
+/// `propose_v2` must verify through the market contract's
+/// `verify_signature_v2` (bound to the network passphrase hash and resolution
+/// epoch, with its own `valid_until` expiry) and never fall back to the legacy
+/// V1 `verify_signature` (#1411).
+#[test]
+fn propose_v2_uses_verify_signature_v2_not_legacy_verify_signature() {
+    let env = Env::default();
+    let (client, _, market_contract, token) = setup(&env);
+    set_time(&env, 1_000);
+
+    // Disable V1 on the market: a `propose_v2` that still routed through the
+    // legacy `verify_signature` entrypoint would now fail.
+    MockMarketClient::new(&env, &market_contract).set_v1_disabled(&true);
+
+    let proposer = Address::generate(&env);
+    fund(&env, &token, &proposer, BOND);
+    let window = MIN_WINDOW;
+    let valid_until = env.ledger().timestamp() + window + 7_200;
+    let passphrase_hash = BytesN::from_array(&env, &[5u8; 32]);
+    let candidate_id = client.propose_v2(
+        &proposer,
+        &21u32,
+        &true,
+        &signature(&env),
+        &valid_until,
+        &3u32,
+        &passphrase_hash,
+        &evidence(&env),
+        &window,
+        &BOND,
+    );
+
+    let candidate = client.get_candidate(&candidate_id).unwrap();
+    assert_eq!(candidate.epoch, 3u32);
+    assert_eq!(candidate.passphrase_hash, Some(passphrase_hash));
+    assert_eq!(candidate.signature_expiry, valid_until);
+}
+
+/// Failure path of the V2 verification: `propose_v2` must surface the market's
+/// `verify_signature_v2` rejection (reserved all-zero signature) and must not
+/// create a candidate (#1411).
+#[test]
+fn propose_v2_fails_when_verify_signature_v2_rejects() {
+    let env = Env::default();
+    let (client, _, market_contract, token) = setup(&env);
+    set_time(&env, 1_000);
+    MockMarketClient::new(&env, &market_contract).set_v1_disabled(&true);
+
+    let proposer = Address::generate(&env);
+    fund(&env, &token, &proposer, BOND);
+    let bad_sig = BytesN::from_array(&env, &[0u8; 64]);
+    let err = client
+        .try_propose_v2(
+            &proposer,
+            &22u32,
+            &true,
+            &bad_sig,
+            &(env.ledger().timestamp() + 600),
+            &1u32,
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &evidence(&env),
+            &MIN_WINDOW,
+            &BOND,
+        )
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::Unauthorized);
+    assert_eq!(client.get_candidate_id_for_market(&22u32), None);
+}
+
 /// A candidate proposed via `propose_v2` must not be re-signable through the
 /// V1-only `appeal` path — that would silently downgrade a V2-verified
 /// candidate (still carrying its original `passphrase_hash`) to a
@@ -1668,6 +1783,41 @@ fn slash_collateral_emits_collateral_slashed_event() {
     // State must be correct: balance zeroed, funds at recipient.
     assert_eq!(client.get_proposer_collateral(&proposer), 0i128);
     assert_eq!(balance(&env, &token, &recipient), 10_000_000i128);
+}
+
+// ── Issue #1413: slash_collateral documented behavior ─────────────────────────
+
+/// `slash_collateral` is documented as "Slash the full collateral of an
+/// incorrect proposer (admin only)". This test pins that contract: the admin
+/// call slashes the *entire* deposited balance to the recipient, and a
+/// non-admin caller is rejected with `NotAdmin` while the balance is left
+/// untouched.
+#[test]
+fn slash_collateral_slashes_full_collateral_admin_only() {
+    let env = Env::default();
+    let (client, admin, _market_contract, token) = setup(&env);
+
+    let proposer = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let stranger = Address::generate(&env);
+
+    fund(&env, &token, &proposer, 7_500_000i128);
+    client.deposit_collateral(&proposer, &token, &7_500_000i128);
+    assert_eq!(client.get_proposer_collateral(&proposer), 7_500_000i128);
+
+    // Failure path: a non-admin cannot slash, and nothing moves.
+    assert_eq!(
+        client.try_slash_collateral(&stranger, &proposer, &token, &recipient),
+        Err(Ok(ContractError::NotAdmin))
+    );
+    assert_eq!(client.get_proposer_collateral(&proposer), 7_500_000i128);
+    assert_eq!(balance(&env, &token, &recipient), 0i128);
+
+    // Admin path: the full collateral is slashed to the recipient.
+    let slashed = client.slash_collateral(&admin, &proposer, &token, &recipient);
+    assert_eq!(slashed, 7_500_000i128);
+    assert_eq!(client.get_proposer_collateral(&proposer), 0i128);
+    assert_eq!(balance(&env, &token, &recipient), 7_500_000i128);
 }
 
 // ── Issue #912 / #920: challenge window and dispute events ────────────────────
@@ -2892,6 +3042,46 @@ fn void_market_emits_bond_refunded_for_challenger() {
         .into_val(&env);
     assert_eq!(reason, crate::types::BondRefundReason::MarketVoided);
     assert_eq!(balance(&env, &token, &challenger), before + BOND);
+}
+
+/// Issue #1414: `void_market` is admin-only, timelocked, and — once the
+/// arbitration timelock has elapsed — slashes the proposer's bond (rewarding
+/// the disputing challenger per the documented split), refunds the
+/// challenger's own bond in full, and moves the market to `Canceled`.
+#[test]
+fn void_market_is_admin_only_and_slashes_proposer_bond() {
+    let env = Env::default();
+    let (client, admin, market_contract, token) = setup(&env);
+    let (candidate_id, proposer, challenger) =
+        setup_challenged_candidate_past_timelock(&env, &client, &token, 43u32, true);
+
+    // Admin-only: a non-admin caller is rejected and nothing is settled.
+    let rando = Address::generate(&env);
+    assert_eq!(
+        client.try_void_market(&rando, &candidate_id),
+        Err(Ok(ContractError::NotAdmin))
+    );
+    assert_eq!(
+        client.get_candidate(&candidate_id).unwrap().status,
+        crate::types::CandidateStatus::Challenged
+    );
+
+    let challenger_before = balance(&env, &token, &challenger);
+    let voided = client.void_market(&admin, &candidate_id);
+    assert_eq!(voided.status, crate::types::CandidateStatus::Voided);
+
+    // Proposer's bond is slashed: REWARD_BPS (50%) to the challenger, the
+    // rest burned/treasury — never returned to the proposer.
+    let reward = BOND * 5_000 / 10_000;
+    assert_eq!(balance(&env, &token, &proposer), 0i128);
+    // Challenger gets their own bond refunded in full plus the reward share.
+    assert_eq!(balance(&env, &token, &challenger), challenger_before + BOND + reward);
+
+    // The market contract's `void_market` was invoked, moving it to Canceled.
+    assert_eq!(
+        MockMarketClient::new(&env, &market_contract).get_market_status(&43u32),
+        MarketStatus::Canceled
+    );
 }
 
 /// `BondRefunded` supports a zero `amount` payload (e.g. a recorded
