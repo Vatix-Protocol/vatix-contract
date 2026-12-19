@@ -378,6 +378,69 @@ mod share_collateral_invariants {
             });
             prop_assert_eq!(result, Err(ContractError::InsufficientCollateral));
         }
+    }
+
+    /// Deterministic coverage for the zero-slack boundary (#1375): pins the
+    /// documented behavior of `prop_zero_slack_boundary_is_covered` — with
+    /// `locked == deposited` (zero slack), available collateral is exactly
+    /// zero, the `locked <= deposited` invariant still holds at the boundary
+    /// itself, and any positive withdrawal is rejected.
+    #[test]
+    fn zero_slack_boundary_is_covered_deterministic() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let user = Address::generate(&env);
+        let market_id = 1u32;
+        let token_admin = Address::generate(&env);
+        let token = env.register_stellar_asset_contract_v2(token_admin);
+        let collateral_token = token.address();
+        let contract_id = env.register(crate::MarketContract, ());
+
+        let market = make_market(&env, market_id, &collateral_token);
+        let locked = positions::calculate_locked_collateral(1_000, 1_000, 5_000);
+        let deposited = locked; // zero slack: locked == deposited exactly
+        let position = Position {
+            market_id,
+            user: user.clone(),
+            yes_shares: 1_000,
+            no_shares: 1_000,
+            locked_collateral: locked,
+            total_deposited: deposited,
+            is_settled: false,
+        };
+
+        env.as_contract(&contract_id, || {
+            storage::set_version(&env);
+            storage::set_market(&env, market_id, &market).unwrap();
+            storage::set_position(&env, market_id, &user, &position).unwrap();
+            storage::set_fee_rate_bps(&env, 0);
+        });
+
+        soroban_sdk::token::StellarAssetClient::new(&env, &collateral_token)
+            .mint(&contract_id, &deposited);
+
+        let stored = env.as_contract(&contract_id, || {
+            storage::get_position(&env, market_id, &user).unwrap().expect("position exists")
+        });
+        let available = stored.total_deposited - stored.locked_collateral;
+
+        assert_eq!(available, 0, "available collateral must be exactly zero at the boundary");
+        assert!(
+            stored.locked_collateral <= stored.total_deposited,
+            "locked={} > deposited={} at zero-slack boundary",
+            stored.locked_collateral,
+            stored.total_deposited
+        );
+
+        // Failure path: with zero available collateral, any positive withdrawal is rejected.
+        let result = env.as_contract(&contract_id, || {
+            withdraw_unused_collateral(env.clone(), user.clone(), market_id, 1)
+        });
+        assert_eq!(result, Err(ContractError::InsufficientCollateral));
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2_000))]
 
         /// Invariant: after successful deposit, locked <= total_deposited
         #[test]
