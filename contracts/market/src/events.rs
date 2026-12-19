@@ -1689,6 +1689,52 @@ mod tests {
     }
 
     #[test]
+    fn test_emit_collateral_withdrawn() {
+        let env = Env::default();
+        let contract_id = env.register(MarketContract, ());
+
+        let user = Address::generate(&env);
+        let market_id = 3u32;
+        let amount = 2_000_000i128;
+        let new_total = 3_000_000i128;
+
+        env.as_contract(&contract_id, || {
+            emit_collateral_withdrawn(&env, &user, market_id, amount, new_total);
+        });
+
+        let events = env.events().all();
+        assert_eq!(events.len(), 1);
+
+        let event = events.first().unwrap();
+        let topics = &event.1;
+        assert_eq!(topics.len(), 4);
+
+        let topic0: Symbol = topics.get(0).unwrap().into_val(&env);
+        assert_eq!(topic0, Symbol::new(&env, "collateral_withdrawn"));
+
+        let topic1: u32 = topics.get(1).unwrap().into_val(&env);
+        assert_eq!(topic1, EVENT_VERSION);
+
+        let topic2: Address = topics.get(2).unwrap().into_val(&env);
+        assert_eq!(topic2, user);
+
+        let topic3: u32 = topics.get(3).unwrap().into_val(&env);
+        assert_eq!(topic3, market_id);
+
+        let data: Map<Symbol, Val> = event.2.try_into_val(&env).unwrap();
+        let amount_val: i128 = data
+            .get(Symbol::new(&env, "amount"))
+            .unwrap()
+            .into_val(&env);
+        let new_total_val: i128 = data
+            .get(Symbol::new(&env, "new_total"))
+            .unwrap()
+            .into_val(&env);
+        assert_eq!(amount_val, amount);
+        assert_eq!(new_total_val, new_total);
+    }
+
+    #[test]
     fn test_emit_position_updated() {
         let env = Env::default();
         let contract_id = env.register(MarketContract, ());
@@ -1801,6 +1847,51 @@ mod tests {
         let user = Address::generate(&env);
         let amount = 1000i128;
         let new_total = 1000i128;
+
+        env.as_contract(&contract_id, || {
+            emit_collateral_deposited(&env, &user, market_id, amount, new_total);
+        });
+
+        let events = env.events().all();
+        assert_eq!(events.len(), 1);
+
+        let event = events.first().unwrap();
+        let topics = &event.1;
+
+        let topic0: Symbol = topics.get(0).unwrap().into_val(&env);
+        assert_eq!(topic0, Symbol::new(&env, "collateral_deposited"));
+
+        let topic1: u32 = topics.get(1).unwrap().into_val(&env);
+        assert_eq!(topic1, EVENT_VERSION);
+
+        let topic2: Address = topics.get(2).unwrap().into_val(&env);
+        assert_eq!(topic2, user);
+
+        let topic3: u32 = topics.get(3).unwrap().into_val(&env);
+        assert_eq!(topic3, market_id);
+
+        let data: Map<Symbol, Val> = event.2.try_into_val(&env).unwrap();
+        let amount_val: i128 = data
+            .get(Symbol::new(&env, "amount"))
+            .unwrap()
+            .into_val(&env);
+        let new_total_val: i128 = data
+            .get(Symbol::new(&env, "new_total"))
+            .unwrap()
+            .into_val(&env);
+        assert_eq!(amount_val, amount);
+        assert_eq!(new_total_val, new_total);
+    }
+
+    #[test]
+    fn test_emit_collateral_deposited_documented_behavior() {
+        let env = Env::default();
+        let contract_id = env.register(MarketContract, ());
+
+        let market_id = 7u32;
+        let user = Address::generate(&env);
+        let amount = 5_000_000i128;
+        let new_total = 12_500_000i128;
 
         env.as_contract(&contract_id, || {
             emit_collateral_deposited(&env, &user, market_id, amount, new_total);
@@ -2182,5 +2273,53 @@ mod tests {
         assert_eq!(old_val, old_key);
         assert_eq!(new_val, new_key);
         assert_eq!(updated_val, updated_at);
+    }
+
+    /// #1359: `emit_fee_retained_no_treasury` must publish exactly one
+    /// `fee_retained_no_treasury` event carrying the full retained fee, so the
+    /// "treasury unset" path stays observable on-chain (the fee is never
+    /// dropped or burned). Locks the wire shape: topics
+    /// `[event_name, version, market_id, user]` and a single `fee_amount` field.
+    #[test]
+    fn test_emit_fee_retained_no_treasury_documented_behavior() {
+        let env = Env::default();
+        let contract_id = env.register(MarketContract, ());
+
+        let market_id = 9u32;
+        let user = Address::generate(&env);
+        let fee_amount = 1_234i128; // non-zero fee retained in the contract
+
+        env.as_contract(&contract_id, || {
+            emit_fee_retained_no_treasury(&env, market_id, &user, fee_amount);
+        });
+
+        let events = env.events().all();
+        assert_eq!(events.len(), 1);
+
+        let event = events.first().unwrap();
+        assert_eq!(event.0, contract_id);
+
+        let topics = &event.1;
+        assert_eq!(topics.len(), 4);
+
+        let topic0: Symbol = topics.get(0).unwrap().into_val(&env);
+        assert_eq!(topic0, Symbol::new(&env, "fee_retained_no_treasury"));
+
+        let topic1: u32 = topics.get(1).unwrap().into_val(&env);
+        assert_eq!(topic1, EVENT_VERSION);
+
+        let topic2: u32 = topics.get(2).unwrap().into_val(&env);
+        assert_eq!(topic2, market_id);
+
+        let topic3: Address = topics.get(3).unwrap().into_val(&env);
+        assert_eq!(topic3, user);
+
+        let data: Map<Symbol, Val> = event.2.try_into_val(&env).unwrap();
+        assert_eq!(data.len(), 1);
+        let fee_val: i128 = data
+            .get(Symbol::new(&env, "fee_amount"))
+            .unwrap()
+            .into_val(&env);
+        assert_eq!(fee_val, fee_amount);
     }
 }
