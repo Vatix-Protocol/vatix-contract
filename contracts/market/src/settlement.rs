@@ -561,6 +561,144 @@ mod tests {
         assert_eq!(result, Err(ContractError::PositionAlreadySettled));
     }
 
+    /// #1363: `settle_position` must load the market and the user's position,
+    /// validate eligibility, compute the payout, mark the position settled via
+    /// `execute_settlement` (emitting `PositionSettled`), persist the updated
+    /// position, and transfer the payout in collateral (SAC) tokens to the
+    /// user. Fails if any of those steps is removed.
+    #[test]
+    fn test_settle_position_documented_behavior() {
+        use soroban_sdk::token::{StellarAssetClient, TokenClient};
+        use soroban_sdk::Symbol;
+
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let contract_id = env.register(crate::MarketContract, ());
+        let admin = Address::generate(&env);
+        env.as_contract(&contract_id, || {
+            storage::set_admin(&env, &admin);
+            storage::set_version(&env);
+        });
+
+        let token_admin = Address::generate(&env);
+        let token = env.register_stellar_asset_contract_v2(token_admin);
+        let collateral_token = token.address();
+        let sac = StellarAssetClient::new(&env, &collateral_token);
+
+        let user = Address::generate(&env);
+        let market_id = 1u32;
+        let yes_shares = 100i128;
+        let no_shares = 30i128;
+
+        // Market resolved YES, and the user's unsettled position.
+        let mut market = create_test_market(&env, MarketStatus::Resolved, Some(true));
+        market.id = market_id;
+        market.collateral_token = collateral_token.clone();
+        let mut position = create_test_position(&env, yes_shares, no_shares, false);
+        position.market_id = market_id;
+        position.user = user.clone();
+
+        env.as_contract(&contract_id, || {
+            storage::set_market(&env, market_id, &market).unwrap();
+            storage::set_position(&env, market_id, &user, &position).unwrap();
+        });
+
+        // Fund the contract so it can pay the payout out.
+        sac.mint(&contract_id, &(yes_shares + no_shares));
+
+        env.events().all(); // clear setup events
+
+        let payout = env.as_contract(&contract_id, || {
+            settle_position(&env, &user, market_id)
+        });
+        assert_eq!(payout, Ok(yes_shares));
+
+        // Payout transferred in collateral SAC tokens to the user.
+        let token_client = TokenClient::new(&env, &collateral_token);
+        assert_eq!(token_client.balance(&user), yes_shares);
+        assert_eq!(
+            token_client.balance(&contract_id),
+            no_shares,
+            "contract must only transfer the payout"
+        );
+
+        // Updated position persisted with is_settled set.
+        let stored = env
+            .as_contract(&contract_id, || {
+                storage::get_position(&env, market_id, &user)
+            })
+            .unwrap()
+            .unwrap();
+        assert!(stored.is_settled);
+
+        // PositionSettled emitted.
+        let events = env.events().all();
+        let settled_sym = Symbol::new(&env, "position_settled_event");
+        assert!(
+            events.iter().any(|e| e
+                .1
+                .iter()
+                .any(|t| Symbol::try_from_val(&env, &t).map(|s| s == settled_sym).unwrap_or(false))),
+            "PositionSettled event must be emitted"
+        );
+    }
+
+    /// #1363: the documented failure path — a market that has not been
+    /// resolved must be rejected with `MarketNotResolved`, and no payout is
+    /// transferred.
+    #[test]
+    fn test_settle_position_unresolved_market_fails() {
+        use soroban_sdk::token::{StellarAssetClient, TokenClient};
+
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let contract_id = env.register(crate::MarketContract, ());
+        let admin = Address::generate(&env);
+        env.as_contract(&contract_id, || {
+            storage::set_admin(&env, &admin);
+            storage::set_version(&env);
+        });
+
+        let token_admin = Address::generate(&env);
+        let token = env.register_stellar_asset_contract_v2(token_admin);
+        let collateral_token = token.address();
+        let sac = StellarAssetClient::new(&env, &collateral_token);
+
+        let user = Address::generate(&env);
+        let market_id = 1u32;
+
+        let mut market = create_test_market(&env, MarketStatus::Active, None);
+        market.id = market_id;
+        market.collateral_token = collateral_token.clone();
+        let mut position = create_test_position(&env, 100, 0, false);
+        position.market_id = market_id;
+        position.user = user.clone();
+
+        env.as_contract(&contract_id, || {
+            storage::set_market(&env, market_id, &market).unwrap();
+            storage::set_position(&env, market_id, &user, &position).unwrap();
+        });
+        sac.mint(&contract_id, &100);
+
+        let result = env.as_contract(&contract_id, || {
+            settle_position(&env, &user, market_id)
+        });
+        assert_eq!(result, Err(ContractError::MarketNotResolved));
+
+        // No payout transferred and position left unsettled.
+        let token_client = TokenClient::new(&env, &collateral_token);
+        assert_eq!(token_client.balance(&user), 0);
+        let stored = env
+            .as_contract(&contract_id, || {
+                storage::get_position(&env, market_id, &user)
+            })
+            .unwrap()
+            .unwrap();
+        assert!(!stored.is_settled);
+    }
+
     #[test]
     fn test_execute_settlement_marks_as_settled() {
         let env = Env::default();
