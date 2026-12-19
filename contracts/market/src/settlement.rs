@@ -1237,6 +1237,29 @@ mod tests {
         (env, contract_id, market_id, collateral_token)
     }
 
+    /// #1422: `setup_resolved_market` must return a usable env, contract id,
+    /// market id and collateral token, with the market resolved YES.
+    #[test]
+    fn test_setup_resolved_market_returns_resolved_yes_market() {
+        let (env, contract_id, market_id, collateral_token) = setup_resolved_market();
+
+        // The returned contract id hosts the market contract.
+        let client = crate::MarketContractClient::new(&env, &contract_id);
+        assert_eq!(client.get_market_id(), market_id);
+
+        // The returned collateral token is a live Stellar asset contract.
+        let token_client = soroban_sdk::token::TokenClient::new(&env, &collateral_token);
+        assert_eq!(token_client.decimals(), 7);
+
+        // The market is resolved YES.
+        let market = env
+            .as_contract(&contract_id, || storage::get_market(&env, market_id))
+            .expect("version check failed")
+            .expect("market should exist");
+        assert_eq!(market.status, MarketStatus::Resolved);
+        assert_eq!(market.result, Some(true));
+    }
+
     #[test]
     fn test_batch_settle_rejects_unresolved_market() {
         use crate::MarketContract;
