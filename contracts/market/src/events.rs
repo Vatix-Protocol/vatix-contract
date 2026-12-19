@@ -1803,6 +1803,57 @@ mod tests {
         assert_ne!(void_topic.to_string(), cancel_topic.to_string());
     }
 
+    /// Issue #1367: `emit_market_voided` must publish a `MarketVoided` event
+    /// that is distinct from `MarketCanceled` — different topic, different
+    /// payload field names, and no `canceler`/`canceled_at` keys.
+    #[test]
+    fn test_emit_market_voided_documented_behavior() {
+        let env = Env::default();
+        let contract_id = env.register(MarketContract, ());
+
+        let market_id = 42u32;
+        let voided_by = Address::generate(&env);
+        let voided_at = 1_700_000_123u64;
+
+        env.as_contract(&contract_id, || {
+            emit_market_voided(&env, market_id, &voided_by, voided_at);
+        });
+
+        let events = env.events().all();
+        assert_eq!(events.len(), 1);
+
+        let event = events.first().unwrap();
+        let topics = &event.1;
+
+        // Topic 0 is the void-specific event name, not `market_canceled`.
+        let topic0: Symbol = topics.get(0).unwrap().into_val(&env);
+        assert_eq!(topic0, Symbol::new(&env, "market_voided"));
+        assert_ne!(topic0, Symbol::new(&env, "market_canceled"));
+
+        // Topics 1 and 2 are the shared version + market_id indexing.
+        let topic1: u32 = topics.get(1).unwrap().into_val(&env);
+        assert_eq!(topic1, EVENT_VERSION);
+        let topic2: u32 = topics.get(2).unwrap().into_val(&env);
+        assert_eq!(topic2, market_id);
+
+        // Payload carries the void-specific fields.
+        let data: Map<Symbol, Val> = event.2.try_into_val(&env).unwrap();
+        let voided_by_val: Address = data
+            .get(Symbol::new(&env, "voided_by"))
+            .unwrap()
+            .into_val(&env);
+        let voided_at_val: u64 = data
+            .get(Symbol::new(&env, "voided_at"))
+            .unwrap()
+            .into_val(&env);
+        assert_eq!(voided_by_val, voided_by);
+        assert_eq!(voided_at_val, voided_at);
+
+        // The cancel-only payload keys must be absent from a void event.
+        assert!(data.get(Symbol::new(&env, "canceler")).is_none());
+        assert!(data.get(Symbol::new(&env, "canceled_at")).is_none());
+    }
+
     #[test]
     fn test_emit_collateral_withdrawn() {
         let env = Env::default();
@@ -2249,6 +2300,93 @@ mod tests {
     }
 
     #[test]
+    fn test_emit_oracle_signature_verified_false_outcome() {
+        let env = Env::default();
+        let contract_id = env.register(MarketContract, ());
+
+        let market_id = 42u32;
+        let outcome = false;
+        let verified_at = 9876543210u64;
+
+        env.as_contract(&contract_id, || {
+            emit_oracle_signature_verified(&env, market_id, outcome, verified_at);
+        });
+
+        let events = env.events().all();
+        assert_eq!(events.len(), 1);
+
+        let event = events.first().unwrap();
+        let topics = &event.1;
+
+        let topic0: Symbol = topics.get(0).unwrap().into_val(&env);
+        assert_eq!(topic0, Symbol::new(&env, "oracle_signature_verified"));
+
+        let topic1: u32 = topics.get(1).unwrap().into_val(&env);
+        assert_eq!(topic1, EVENT_VERSION);
+
+        let topic2: u32 = topics.get(2).unwrap().into_val(&env);
+        assert_eq!(topic2, market_id);
+
+        let data: Map<Symbol, Val> = event.2.try_into_val(&env).unwrap();
+        let outcome_val: bool = data
+            .get(Symbol::new(&env, "outcome"))
+            .unwrap()
+            .into_val(&env);
+        let verified_at_val: u64 = data
+            .get(Symbol::new(&env, "verified_at"))
+            .unwrap()
+            .into_val(&env);
+        assert_eq!(outcome_val, outcome);
+        assert_eq!(verified_at_val, verified_at);
+    }
+
+    #[test]
+    fn test_emit_fee_calculated_documented_behavior() {
+        let env = Env::default();
+        let contract_id = env.register(MarketContract, ());
+
+        let market_id = 42u32;
+        let user = Address::generate(&env);
+        let fee_amount = 250i128;
+        let available_after_fee = 9_750i128;
+
+        env.as_contract(&contract_id, || {
+            emit_fee_calculated(&env, market_id, &user, fee_amount, available_after_fee);
+        });
+
+        let events = env.events().all();
+        assert_eq!(events.len(), 1);
+
+        let event = events.first().unwrap();
+        let topics = &event.1;
+        assert_eq!(topics.len(), 4);
+
+        let topic0: Symbol = topics.get(0).unwrap().into_val(&env);
+        assert_eq!(topic0, Symbol::new(&env, "fee_calculated"));
+
+        let topic1: u32 = topics.get(1).unwrap().into_val(&env);
+        assert_eq!(topic1, EVENT_VERSION);
+
+        let topic2: u32 = topics.get(2).unwrap().into_val(&env);
+        assert_eq!(topic2, market_id);
+
+        let topic3: Address = topics.get(3).unwrap().into_val(&env);
+        assert_eq!(topic3, user);
+
+        let data: Map<Symbol, Val> = event.2.try_into_val(&env).unwrap();
+        let fee_val: i128 = data
+            .get(Symbol::new(&env, "fee_amount"))
+            .unwrap()
+            .into_val(&env);
+        let available_val: i128 = data
+            .get(Symbol::new(&env, "available_after_fee"))
+            .unwrap()
+            .into_val(&env);
+        assert_eq!(fee_val, fee_amount);
+        assert_eq!(available_val, available_after_fee);
+    }
+
+    #[test]
     fn test_emit_fee_calculated() {
         let env = Env::default();
         let contract_id = env.register(MarketContract, ());
@@ -2416,6 +2554,10 @@ mod tests {
         assert_eq!(topic2, market_id);
 
         let data: Map<Symbol, Val> = event.2.try_into_val(&env).unwrap();
+        // Pin the full documented payload: exactly `admin`, `old_oracle_pubkey`,
+        // `new_oracle_pubkey` and `updated_at`, so a change that drops (or adds)
+        // a field fails this focused regression test.
+        assert_eq!(data.len(), 4);
         let admin_val: Address = data.get(Symbol::new(&env, "admin")).unwrap().into_val(&env);
         let old_val: BytesN<32> = data
             .get(Symbol::new(&env, "old_oracle_pubkey"))
