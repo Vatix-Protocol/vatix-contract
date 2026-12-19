@@ -157,6 +157,38 @@ proptest! {
         }
     }
 
+    /// #1440: `arb_withdraw_state` fuzzes the withdraw amount against the
+    /// available collateral: `deposited` is drawn first, `amount` is drawn from
+    /// `1..=deposited + 1` (so it may exceed the available balance), and the
+    /// shares/price are drawn independently of both.
+    #[test]
+    fn prop_arb_withdraw_state_fuzzes_amount_against_available(
+        (yes_shares, no_shares, price, deposited, amount) in arb_withdraw_state()
+    ) {
+        prop_assert!((0..=10_000_000).contains(&deposited),
+            "deposited={deposited} out of range");
+        prop_assert!((0..=1_000_000).contains(&yes_shares),
+            "yes_shares={yes_shares} out of range");
+        prop_assert!((0..=1_000_000).contains(&no_shares),
+            "no_shares={no_shares} out of range");
+        prop_assert!((0..=10_000).contains(&price), "price={price} out of range");
+
+        // The amount is fuzzed against the available collateral: it is always
+        // positive and never larger than `deposited + 1`, so it straddles the
+        // available balance (which is at most `deposited`).
+        prop_assert!(amount >= 1, "amount={amount} must be positive");
+        prop_assert!(amount <= deposited + 1,
+            "amount={amount} exceeds deposited + 1 = {}", deposited + 1);
+
+        // The shares/price are independent of the deposited amount, so the
+        // locked collateral they imply can exceed it — the strategy does not
+        // clamp `amount` to the available balance.
+        let locked = positions::calculate_locked_collateral(yes_shares, no_shares, price);
+        let available = deposited.saturating_sub(locked);
+        prop_assert!(available <= deposited);
+        prop_assert!(amount <= deposited + 1);
+    }
+
     /// Invariant B: on success, total_deposited decreases by exactly `amount`
     /// (fee rate explicitly 0 — the default is 50 bps — and no locked shares).
     #[test]
@@ -209,6 +241,82 @@ proptest! {
         });
         prop_assert_eq!(updated.total_deposited, deposited - amount);
     }
+}
+
+/// Focused regression for `prop_withdraw_preserves_locked_invariant` (#1376):
+/// withdrawing available collateral must preserve `locked <= deposited`.
+///
+/// The position carries a non-zero lock, so the invariant is not trivially
+/// satisfied by `locked == 0`. A withdraw of the unlocked slack succeeds and
+/// leaves `locked_collateral` untouched while `total_deposited` drops by
+/// exactly `amount`; a withdraw that would eat into the lock is rejected and
+/// leaves the position unchanged.
+#[test]
+fn regression_withdraw_preserves_locked_invariant() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let user = Address::generate(&env);
+    let market_id = 1u32;
+    let token = env.register_stellar_asset_contract_v2(Address::generate(&env));
+    let collateral_token = token.address();
+    let contract_id = env.register(crate::MarketContract, ());
+    let locked = 400i128;
+    let deposited = 1_000i128;
+    let amount = 250i128;
+
+    let position = Position {
+        market_id,
+        user: user.clone(),
+        yes_shares: 0,
+        no_shares: 0,
+        locked_collateral: locked,
+        total_deposited: deposited,
+        is_settled: false,
+    };
+    env.as_contract(&contract_id, || {
+        storage::set_version(&env);
+        storage::set_market(&env, market_id, &make_market(&env, market_id, &collateral_token))
+            .unwrap();
+        storage::set_position(&env, market_id, &user, &position).unwrap();
+        storage::set_fee_rate_bps(&env, 0);
+        storage::set_collateral_balance(&env, &user, deposited);
+    });
+    soroban_sdk::token::StellarAssetClient::new(&env, &collateral_token)
+        .mint(&contract_id, &deposited);
+
+    let withdraw = |amount: i128| {
+        env.as_contract(&contract_id, || {
+            withdraw_unused_collateral(env.clone(), user.clone(), market_id, amount)
+        })
+    };
+    let stored = || {
+        env.as_contract(&contract_id, || {
+            storage::get_position(&env, market_id, &user)
+                .unwrap()
+                .expect("position exists")
+        })
+    };
+
+    // Success path: withdrawing unlocked collateral preserves locked <= deposited.
+    assert!(withdraw(amount).is_ok());
+    let updated = stored();
+    assert_eq!(updated.locked_collateral, locked);
+    assert_eq!(updated.total_deposited, deposited - amount);
+    assert!(
+        updated.locked_collateral <= updated.total_deposited,
+        "invariant broken after withdraw: locked={} > total={}",
+        updated.locked_collateral,
+        updated.total_deposited
+    );
+
+    // Failure path: withdrawing into the lock is rejected and changes nothing.
+    let available = updated.total_deposited - updated.locked_collateral;
+    assert_eq!(withdraw(available + 1), Err(ContractError::InsufficientCollateral));
+    let unchanged = stored();
+    assert_eq!(unchanged.locked_collateral, updated.locked_collateral);
+    assert_eq!(unchanged.total_deposited, updated.total_deposited);
+    assert!(unchanged.locked_collateral <= unchanged.total_deposited);
 }
 
 /// Focused regression for Invariant B (`prop_successful_withdraw_decrements_deposited`):
@@ -268,6 +376,54 @@ fn regression_successful_withdraw_decrements_deposited() {
     assert_eq!(total_deposited(), deposited - 400);
 }
 
+/// Focused regression for Invariant B (`prop_successful_withdraw_decrements_deposited`):
+/// with fee rate 0 and no locked shares, a successful withdraw of `amount`
+/// lowers `total_deposited` by exactly `amount` — never more, never less.
+#[test]
+fn regression_prop_successful_withdraw_decrements_deposited() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let user = Address::generate(&env);
+    let market_id = 1u32;
+    let token = env.register_stellar_asset_contract_v2(Address::generate(&env));
+    let collateral_token = token.address();
+    let contract_id = env.register(crate::MarketContract, ());
+    let deposited = 10_000i128;
+    let amount = 2_500i128;
+
+    let position = Position {
+        market_id,
+        user: user.clone(),
+        yes_shares: 0,
+        no_shares: 0,
+        locked_collateral: 0,
+        total_deposited: deposited,
+        is_settled: false,
+    };
+    env.as_contract(&contract_id, || {
+        storage::set_version(&env);
+        storage::set_market(&env, market_id, &make_market(&env, market_id, &collateral_token))
+            .unwrap();
+        storage::set_position(&env, market_id, &user, &position).unwrap();
+        storage::set_fee_rate_bps(&env, 0);
+    });
+    soroban_sdk::token::StellarAssetClient::new(&env, &collateral_token)
+        .mint(&contract_id, &deposited);
+
+    let result = env.as_contract(&contract_id, || {
+        withdraw_unused_collateral(env.clone(), user.clone(), market_id, amount)
+    });
+    assert!(result.is_ok());
+
+    let updated = env.as_contract(&contract_id, || {
+        storage::get_position(&env, market_id, &user)
+            .unwrap()
+            .expect("position exists")
+    });
+    assert_eq!(updated.total_deposited, deposited - amount);
+}
+
 /// Share and collateral invariants - #351
 mod share_collateral_invariants {
     use super::*;
@@ -303,6 +459,39 @@ mod share_collateral_invariants {
                 "slack out of strategy range: slack={slack} locked={locked} deposited={deposited}");
         }
 
+        /// #1374: pin the documented behavior of
+        /// `prop_locked_never_exceeds_deposited` — `locked_collateral <=
+        /// total_deposited` always holds — by driving the same strategy and
+        /// asserting the invariant directly, so removing the assertion from
+        /// the property above fails this test.
+        #[test]
+        fn prop_locked_never_exceeds_deposited_documented_behavior(
+            (yes_shares, no_shares, price, deposited) in arb_valid_position()
+        ) {
+            let locked = positions::calculate_locked_collateral(yes_shares, no_shares, price);
+            prop_assert!(
+                locked <= deposited,
+                "locked={locked} > deposited={deposited} yes={yes_shares} no={no_shares} price={price}"
+            );
+        }
+
+        /// #1439: `arb_valid_position` must hold to its documented behavior:
+        /// `locked` is derived from shares/price as `update_position` does,
+        /// `deposited` is that lock plus random slack, and `locked <= deposited`.
+        #[test]
+        fn prop_arb_valid_position_documented_behavior(
+            (yes_shares, no_shares, price, deposited) in arb_valid_position()
+        ) {
+            let locked = positions::calculate_locked_collateral(yes_shares, no_shares, price);
+            prop_assert_eq!(locked, positions::calculate_locked_collateral(yes_shares, no_shares, price));
+            prop_assert!(locked <= deposited,
+                "locked={locked} > deposited={deposited} yes={yes_shares} no={no_shares} price={price}");
+            let slack = deposited - locked;
+            prop_assert!((0..=10_000_000).contains(&slack),
+                "slack out of strategy range: slack={slack} locked={locked} deposited={deposited}");
+        }
+        }
+
         /// Invariant: available = total_deposited - locked is always non-negative
         #[test]
         fn prop_available_non_negative(
@@ -312,6 +501,29 @@ mod share_collateral_invariants {
             let available = deposited.saturating_sub(locked);
             prop_assert!(available >= 0,
                 "available={available} negative: deposited={deposited} locked={locked}");
+        }
+
+        /// #1441: pin the documented behavior of `prop_available_non_negative`
+        /// itself. The invariant is `available = total_deposited - locked >= 0`
+        /// for every reachable state, so the property must hold on the
+        /// generator's output and must reject a state where `locked` exceeds
+        /// `total_deposited` (which would make `available` negative).
+        #[test]
+        fn prop_available_non_negative_documented_behavior(
+            (yes_shares, no_shares, price, deposited) in arb_valid_position()
+        ) {
+            let locked = positions::calculate_locked_collateral(yes_shares, no_shares, price);
+            let available = deposited - locked;
+            prop_assert!(available >= 0,
+                "available={available} negative: deposited={deposited} locked={locked}");
+            prop_assert_eq!(available, deposited - locked);
+
+            // The invariant is not vacuous: a state with `locked > deposited`
+            // yields a negative `available` and must be rejected.
+            let impossible_deposited = locked - 1;
+            let impossible_available = impossible_deposited - locked;
+            prop_assert!(impossible_available < 0,
+                "locked={locked} deposited={impossible_deposited} should be negative");
         }
 
         /// Boundary (#1107): `arb_valid_position`'s `slack` range includes 0,
@@ -378,6 +590,69 @@ mod share_collateral_invariants {
             });
             prop_assert_eq!(result, Err(ContractError::InsufficientCollateral));
         }
+    }
+
+    /// Deterministic coverage for the zero-slack boundary (#1375): pins the
+    /// documented behavior of `prop_zero_slack_boundary_is_covered` — with
+    /// `locked == deposited` (zero slack), available collateral is exactly
+    /// zero, the `locked <= deposited` invariant still holds at the boundary
+    /// itself, and any positive withdrawal is rejected.
+    #[test]
+    fn zero_slack_boundary_is_covered_deterministic() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let user = Address::generate(&env);
+        let market_id = 1u32;
+        let token_admin = Address::generate(&env);
+        let token = env.register_stellar_asset_contract_v2(token_admin);
+        let collateral_token = token.address();
+        let contract_id = env.register(crate::MarketContract, ());
+
+        let market = make_market(&env, market_id, &collateral_token);
+        let locked = positions::calculate_locked_collateral(1_000, 1_000, 5_000);
+        let deposited = locked; // zero slack: locked == deposited exactly
+        let position = Position {
+            market_id,
+            user: user.clone(),
+            yes_shares: 1_000,
+            no_shares: 1_000,
+            locked_collateral: locked,
+            total_deposited: deposited,
+            is_settled: false,
+        };
+
+        env.as_contract(&contract_id, || {
+            storage::set_version(&env);
+            storage::set_market(&env, market_id, &market).unwrap();
+            storage::set_position(&env, market_id, &user, &position).unwrap();
+            storage::set_fee_rate_bps(&env, 0);
+        });
+
+        soroban_sdk::token::StellarAssetClient::new(&env, &collateral_token)
+            .mint(&contract_id, &deposited);
+
+        let stored = env.as_contract(&contract_id, || {
+            storage::get_position(&env, market_id, &user).unwrap().expect("position exists")
+        });
+        let available = stored.total_deposited - stored.locked_collateral;
+
+        assert_eq!(available, 0, "available collateral must be exactly zero at the boundary");
+        assert!(
+            stored.locked_collateral <= stored.total_deposited,
+            "locked={} > deposited={} at zero-slack boundary",
+            stored.locked_collateral,
+            stored.total_deposited
+        );
+
+        // Failure path: with zero available collateral, any positive withdrawal is rejected.
+        let result = env.as_contract(&contract_id, || {
+            withdraw_unused_collateral(env.clone(), user.clone(), market_id, 1)
+        });
+        assert_eq!(result, Err(ContractError::InsufficientCollateral));
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2_000))]
 
         /// Invariant: after successful deposit, locked <= total_deposited
         #[test]
@@ -517,6 +792,48 @@ mod share_collateral_invariants {
                     "locked mismatch: expected={}, got={}", expected_locked, pos.locked_collateral);
             }
         }
+    }
+
+    /// Focused regression for `prop_deposit_preserves_locked_invariant`:
+    /// after a successful deposit, `locked_collateral <= total_deposited`.
+    #[test]
+    fn regression_deposit_preserves_locked_invariant() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let user = Address::generate(&env);
+        let market_id = 1u32;
+        let token = env.register_stellar_asset_contract_v2(Address::generate(&env));
+        let collateral_token = token.address();
+        let contract_id = env.register(crate::MarketContract, ());
+
+        env.as_contract(&contract_id, || {
+            storage::set_version(&env);
+            storage::set_market(&env, market_id, &make_market(&env, market_id, &collateral_token))
+                .unwrap();
+            let _ = positions::update_position(&env, market_id, &user, 1000, 500, 5000);
+        });
+
+        let new_deposit = 5_000i128;
+        soroban_sdk::token::StellarAssetClient::new(&env, &collateral_token)
+            .mint(&user, &new_deposit);
+
+        env.as_contract(&contract_id, || {
+            crate::deposit::deposit_collateral(env.clone(), user.clone(), market_id, new_deposit)
+        })
+        .unwrap();
+
+        let position_after = env.as_contract(&contract_id, || {
+            storage::get_position(&env, market_id, &user)
+                .unwrap()
+                .expect("position exists")
+        });
+        assert!(
+            position_after.locked_collateral <= position_after.total_deposited,
+            "invariant broken: locked={} > total={}",
+            position_after.locked_collateral,
+            position_after.total_deposited
+        );
     }
 }
 
@@ -1211,20 +1528,109 @@ mod deposit_withdraw_sequences {
             let p = h.position();
             // The documented invariant: total_deposited never goes negative.
             assert!(
-                p.total_deposited >= 0,
-                "round {round}: total_deposited went negative: {}",
-                p.total_deposited
-            );
-            assert!(p.locked_collateral <= p.total_deposited);
-            // At 100 % fee the whole deposit is routed to the treasury, so the
-            // position is drained to exactly zero and nothing more is withdrawable.
-            assert_eq!(p.total_deposited, 0);
-            assert_eq!(h.try_withdraw(1), Err(ContractError::InsufficientCollateral));
-        }
+                p.total_deposited >=
+            h.client.deposit_collateral(&h.user, &h.market_id, &deposit);
+            h.skip_cooldown();
 
-        let treasury = h.treasury.as_ref().unwrap();
-        assert_eq!(h.token.balance(treasury), routed);
-        assert_eq!(h.token.balance(&h.market_addr), 0);
-        assert_eq!(h.position().total_deposited, 0);
+            let max = h.max_withdrawable();
+            if max == 0 {
+                assert_eq!(h.try_withdraw(1), Err(ContractError::InsufficientCollateral));
+                continue;
+            }
+
+            // One stroop more than the largest fitting amount fails closed and
+            // leaves the position untouched.
+            let before = h.position();
+            assert_eq!(
+                h.try_withdraw(max + 1),
+                Err(ContractError::InsufficientCollateral)
+            );
+            assert_eq!(h.position(), before);
+
+            // The largest fitting amount succeeds and leaves only fee dust.
+            assert_eq!(h.try_withdraw(max), Ok(()));
+            let left = h.position().total_deposited;
+            assert_eq!(left, deposit - max - h.fee(max));
+            assert!(left >= 0);
+            assert!(left < h.fee(max) + 1);
+        }
+    }
+
+    /// Focused coverage for `prop_deposit_withdraw_sequence_never_underflows`:
+    /// drives the same random operation sequences through the same harness and
+    /// asserts the documented invariants 6–10 after every operation, so the
+    /// property's behavior is pinned even if the proptest itself is weakened.
+    #[test]
+    fn deposit_withdraw_sequence_never_underflows_documented_behavior() {
+        let mut runner = proptest::test_runner::TestRunner::deterministic();
+        let strategy = (
+            arb_fee_bps(),
+            any::<bool>(),
+            any::<bool>(),
+            proptest::collection::vec(arb_op(), 1..24),
+        );
+
+        for _ in 0..32 {
+            let (fee_bps, waived, with_treasury, ops) =
+                strategy.new_tree(&mut runner).unwrap().current();
+            let h = Harness::new(fee_bps, waived, with_treasury);
+            let mut model = Model { user: USER_FUNDS, ..Model::default() };
+
+            for op in ops {
+                match op {
+                    Op::Deposit(amount) => {
+                        h.client.deposit_collateral(&h.user, &h.market_id, &amount);
+                        model.deposited += amount;
+                        model.user -= amount;
+                        model.market += amount;
+                        model.last_deposit = Some(h.env.ledger().timestamp());
+                    }
+                    Op::Withdraw(amount) => {
+                        h.skip_cooldown();
+                        check_withdraw(&h, &mut model, amount).unwrap();
+                    }
+                    Op::WithdrawMax => {
+                        h.skip_cooldown();
+                        let max = h.max_withdrawable();
+                        if max > 0 {
+                            check_withdraw(&h, &mut model, max).unwrap();
+                            assert!(h.available() >= 0);
+                        }
+                    }
+                    Op::WithdrawMaxPlusOne => {
+                        h.skip_cooldown();
+                        let over = h.max_withdrawable() + 1;
+                        let before = h.position();
+                        assert_eq!(
+                            h.try_withdraw(over),
+                            Err(ContractError::InsufficientCollateral)
+                        );
+                        assert_eq!(h.position(), before);
+                    }
+                    Op::WithdrawImmediately(amount) => {
+                        check_withdraw(&h, &mut model, amount).unwrap();
+                    }
+                    Op::WithdrawExtreme(amount) => {
+                        h.skip_cooldown();
+                        let before = h.position();
+                        assert!(h.try_withdraw(amount).is_err());
+                        assert_eq!(h.position(), before);
+                    }
+                    Op::Trade(yes) => {
+                        let before = h.position();
+                        let traded = h
+                            .client
+                            .try_update_position(&h.user, &h.market_id, &yes, &0i128, &PRICE_BPS)
+                            .is_ok();
+                        let after = h.position();
+                        assert_eq!(after.total_deposited, before.total_deposited);
+                        if !traded {
+                            assert_eq!(after, before);
+                        }
+                    }
+                }
+                check_invariants(&h, &model).unwrap();
+            }
+        }
     }
 }

@@ -1110,4 +1110,66 @@ mod tests {
             "cooldown must not fire when no deposit has been recorded"
         );
     }
+
+    /// #1361: single focused test pinning the documented behavior of
+    /// `withdraw_unused_collateral`:
+    /// - locked collateral is enforced (`available = total_deposited - locked`),
+    ///   rejecting with `InsufficientCollateral` when `amount + fee > available`;
+    /// - the fee is deducted on top of the requested amount, so the user
+    ///   receives exactly `amount` and `total_deposited` drops by `amount + fee`.
+    #[test]
+    fn test_withdraw_unused_collateral_documented_behavior() {
+        use soroban_sdk::token::StellarAssetClient;
+        let env = setup_env();
+        let user = Address::generate(&env);
+        let market_id = 1u32;
+        let token_admin = Address::generate(&env);
+        let token = env.register_stellar_asset_contract_v2(token_admin).address();
+        let contract_id = env.register(crate::MarketContract, ());
+        let market = create_test_market(&env, market_id, &token);
+        // total_deposited=100, locked_collateral=60 → available=40, fee 10%
+        let position = Position {
+            market_id,
+            user: user.clone(),
+            yes_shares: 120,
+            no_shares: 0,
+            locked_collateral: 60,
+            total_deposited: 100,
+            is_settled: false,
+        };
+        env.as_contract(&contract_id, || {
+            storage::set_version(&env);
+            storage::set_market(&env, market_id, &market).unwrap();
+            storage::set_position(&env, market_id, &user, &position).unwrap();
+            storage::set_fee_rate_bps(&env, 1_000); // 10%
+        });
+        env.mock_all_auths();
+        StellarAssetClient::new(&env, &token).mint(&contract_id, &200);
+        let token_client = soroban_sdk::token::Client::new(&env, &token);
+
+        // Failure path: 37 + fee(3) = 40 == available → ok, but 38 + fee(3) = 41
+        // exceeds available(40) and must be rejected with InsufficientCollateral.
+        let rejected = env.as_contract(&contract_id, || {
+            withdraw_unused_collateral(env.clone(), user.clone(), market_id, 38)
+        });
+        assert_eq!(rejected, Err(ContractError::InsufficientCollateral));
+        let unchanged = env.as_contract(&contract_id, || {
+            storage::get_position(&env, market_id, &user).unwrap().unwrap()
+        });
+        assert_eq!(unchanged.total_deposited, 100);
+        assert_eq!(token_client.balance(&user), 0);
+
+        // Success path: withdraw 37 → fee = 3, total_required = 40 == available.
+        // User receives exactly 37; total_deposited drops by 40 to the locked 60.
+        let accepted = env.as_contract(&contract_id, || {
+            withdraw_unused_collateral(env.clone(), user.clone(), market_id, 37)
+        });
+        assert!(accepted.is_ok());
+        assert_eq!(token_client.balance(&user), 37);
+        let updated = env.as_contract(&contract_id, || {
+            storage::get_position(&env, market_id, &user).unwrap().unwrap()
+        });
+        assert_eq!(updated.total_deposited, 60);
+        assert_eq!(updated.locked_collateral, 60);
+    }
 }
