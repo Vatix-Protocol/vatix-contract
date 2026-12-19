@@ -686,6 +686,32 @@ mod fee_rounding_invariants {
                 "expected fee_amount == 0 at 0 bps, got fee={} for amount={}", fee_amount, amount);
         }
     }
+
+    /// #1444: pins the documented near-zero behavior of
+    /// `prop_fee_rounding_near_zero_amount` — for amounts in 1..=1000 stroops
+    /// the fee is always in `[0, amount]`, and at the smallest nonzero rate
+    /// (1 bps) every such amount floors the fee to exactly zero.
+    #[test]
+    fn near_zero_amount_fee_rounds_down_to_zero() {
+        for amount in 1i128..=1_000i128 {
+            let fee_amount = validation::calculate_fee(amount, 1i128)
+                .expect("calculate_fee must not error for valid inputs");
+            assert_eq!(
+                fee_amount, 0,
+                "expected fee to floor to 0 for amount={amount} at 1 bps"
+            );
+
+            for fee_rate_bps in 0i128..=10_000i128 {
+                let fee_amount = validation::calculate_fee(amount, fee_rate_bps)
+                    .expect("calculate_fee must not error for valid inputs");
+                assert!(fee_amount >= 0, "fee_amount={fee_amount} negative");
+                assert!(
+                    fee_amount <= amount,
+                    "fee_amount={fee_amount} exceeds amount={amount} at bps={fee_rate_bps}"
+                );
+            }
+        }
+    }
 }
 
 /// #897: random deposit/withdraw sequences through the real entrypoints.
