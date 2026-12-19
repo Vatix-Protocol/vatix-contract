@@ -995,6 +995,105 @@ mod tests {
             assert_eq!(result, Err(PositionError::DuplicateRequest));
         });
     }
+
+    #[test]
+    fn test_merge_positions_rejects_invalid_market_price() {
+        let env = setup_env();
+        let contract_id = env.register(crate::MarketContract, ());
+        let owner = sample_user(&env, 1);
+        let primary = sample_user(&env, 2);
+        let other = sample_user(&env, 3);
+        let market_id = 42;
+
+        env.as_contract(&contract_id, || {
+            crate::storage::set_version(&env);
+            crate::storage::set_position(
+                &env,
+                market_id,
+                &primary,
+                &test_position(market_id, primary.clone(), 100, 30, 35, 200, false),
+            )
+            .unwrap();
+            crate::storage::set_position(
+                &env,
+                market_id,
+                &other,
+                &test_position(market_id, other.clone(), 40, 20, 20, 60, false),
+            )
+            .unwrap();
+
+            let primary_before =
+                crate::storage::get_position(&env, market_id, &primary).unwrap().unwrap();
+            let other_before =
+                crate::storage::get_position(&env, market_id, &other).unwrap().unwrap();
+
+            // Price outside 0–10_000 is rejected before any write.
+            let result =
+                merge_positions(&env, market_id, &owner, &primary, &other, &owner, 10_001, 1);
+            assert_eq!(result, Err(PositionError::InvalidMarketPrice));
+
+            let primary_after =
+                crate::storage::get_position(&env, market_id, &primary).unwrap().unwrap();
+            let other_after =
+                crate::storage::get_position(&env, market_id, &other).unwrap().unwrap();
+
+            // Fail-closed: neither position is touched on a price validation error.
+            assert_eq!(primary_after, primary_before);
+            assert_eq!(other_after, other_before);
+        });
+    }
+
+    #[test]
+    fn test_merge_positions_allows_approved_operator() {
+        let env = setup_env();
+        let contract_id = env.register(crate::MarketContract, ());
+        let owner = sample_user(&env, 1);
+        let primary = sample_user(&env, 2);
+        let other = sample_user(&env, 3);
+        let operator = sample_user(&env, 4);
+        let market_id = 42;
+
+        env.as_contract(&contract_id, || {
+            crate::storage::set_version(&env);
+            crate::storage::set_position(
+                &env,
+                market_id,
+                &primary,
+                &test_position(market_id, primary.clone(), 100, 30, 0, 200, false),
+            )
+            .unwrap();
+            crate::storage::set_position(
+                &env,
+                market_id,
+                &other,
+                &test_position(market_id, other.clone(), 40, 20, 0, 60, false),
+            )
+            .unwrap();
+
+            // Grant operator approval for `owner` -> `operator`.
+            env.storage().persistent().set(
+                &crate::storage::MoneyPathKey::Operator(owner.clone(), operator.clone()),
+                &true,
+            );
+
+            merge_positions(&env, market_id, &owner, &primary, &other, &operator, 5_000, 1)
+                .expect("approved operator should be allowed to merge");
+
+            let primary_after =
+                crate::storage::get_position(&env, market_id, &primary).unwrap().unwrap();
+            let other_after =
+                crate::storage::get_position(&env, market_id, &other).unwrap().unwrap();
+
+            assert_eq!(primary_after.yes_shares, 140);
+            assert_eq!(primary_after.no_shares, 50);
+            assert_eq!(primary_after.total_deposited, 260);
+            assert_eq!(primary_after.locked_collateral, 45);
+            assert_eq!(other_after.yes_shares, 0);
+            assert_eq!(other_after.no_shares, 0);
+            assert_eq!(other_after.total_deposited, 0);
+            assert_eq!(other_after.locked_collateral, 0);
+        });
+    }
 }
 
 #[cfg(test)]
