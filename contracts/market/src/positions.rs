@@ -614,6 +614,23 @@ mod tests {
     }
 
     #[test]
+    fn test_check_protocol_collateral() {
+        // Exactly covered: prospective + locked elsewhere == balance is allowed.
+        assert_eq!(check_protocol_collateral(600, 1_000, 400), Ok(()));
+        // Covered with headroom.
+        assert_eq!(check_protocol_collateral(100, 1_000, 0), Ok(()));
+        // Failure path: prospective + locked elsewhere > balance.
+        assert_eq!(
+            check_protocol_collateral(601, 1_000, 400),
+            Err(PositionError::InsufficientProtocolCollateral)
+        );
+        assert_eq!(
+            check_protocol_collateral(1_001, 1_000, 0),
+            Err(PositionError::InsufficientProtocolCollateral)
+        );
+    }
+
+    #[test]
     fn test_calculate_net_position() {
         assert_eq!(calculate_net_position(100, 30), 70);
         assert_eq!(calculate_net_position(30, 100), -70);
