@@ -2049,6 +2049,47 @@ mod tests {
     }
 
     #[test]
+    fn test_emit_oracle_signature_verified_false_outcome() {
+        let env = Env::default();
+        let contract_id = env.register(MarketContract, ());
+
+        let market_id = 42u32;
+        let outcome = false;
+        let verified_at = 9876543210u64;
+
+        env.as_contract(&contract_id, || {
+            emit_oracle_signature_verified(&env, market_id, outcome, verified_at);
+        });
+
+        let events = env.events().all();
+        assert_eq!(events.len(), 1);
+
+        let event = events.first().unwrap();
+        let topics = &event.1;
+
+        let topic0: Symbol = topics.get(0).unwrap().into_val(&env);
+        assert_eq!(topic0, Symbol::new(&env, "oracle_signature_verified"));
+
+        let topic1: u32 = topics.get(1).unwrap().into_val(&env);
+        assert_eq!(topic1, EVENT_VERSION);
+
+        let topic2: u32 = topics.get(2).unwrap().into_val(&env);
+        assert_eq!(topic2, market_id);
+
+        let data: Map<Symbol, Val> = event.2.try_into_val(&env).unwrap();
+        let outcome_val: bool = data
+            .get(Symbol::new(&env, "outcome"))
+            .unwrap()
+            .into_val(&env);
+        let verified_at_val: u64 = data
+            .get(Symbol::new(&env, "verified_at"))
+            .unwrap()
+            .into_val(&env);
+        assert_eq!(outcome_val, outcome);
+        assert_eq!(verified_at_val, verified_at);
+    }
+
+    #[test]
     fn test_emit_fee_calculated() {
         let env = Env::default();
         let contract_id = env.register(MarketContract, ());
