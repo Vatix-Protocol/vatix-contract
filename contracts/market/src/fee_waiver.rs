@@ -654,4 +654,31 @@ mod fee_waiver_view_tests {
 
         assert!(!client.get_fee_waiver(&stranger));
     }
+
+    /// `has_fee_waiver` returns `true` only for addresses holding a waiver and
+    /// is read-only: it performs no auth, so it succeeds with auth disabled.
+    #[test]
+    fn test_has_fee_waiver_true_only_for_waived_and_requires_no_auth() {
+        let env = Env::default();
+        // Deliberately no `mock_all_auths()`: `has_fee_waiver` must not call
+        // `require_auth`.
+        let contract_id = env.register(crate::MarketContract, ());
+        let admin = Address::generate(&env);
+        let waived = Address::generate(&env);
+        let stranger = Address::generate(&env);
+
+        env.as_contract(&contract_id, || {
+            storage::set_admin(&env, &admin);
+            storage::set_fee_waivers(&env, &soroban_sdk::Vec::from_array(&env, [waived.clone()]));
+        });
+
+        let waived_has = env.as_contract(&contract_id, || has_fee_waiver(&env, &waived));
+        assert!(waived_has, "has_fee_waiver must return true for a waived address");
+
+        let stranger_has = env.as_contract(&contract_id, || has_fee_waiver(&env, &stranger));
+        assert!(
+            !stranger_has,
+            "has_fee_waiver must return false for an address without a waiver"
+        );
+    }
 }
