@@ -151,6 +151,32 @@ fn initialize_rejects_second_call() {
     assert!(!s.client.is_authorized_market(&other_market));
 }
 
+// ── Issue #1402: is_authorized_market documented behavior ──
+
+/// `is_authorized_market` returns `true` only for markets currently registered
+/// as authorized to call `collect_fee`, and `false` for unknown or removed
+/// markets.
+#[test]
+fn is_authorized_market_reflects_registry() {
+    let s = setup();
+
+    // The market registered at initialize is authorized.
+    assert!(s.client.is_authorized_market(&s.market));
+
+    // An unknown market is not authorized.
+    let unknown = Address::generate(&s.env);
+    assert!(!s.client.is_authorized_market(&unknown));
+
+    // Adding a market authorizes it.
+    s.client.add_market(&s.admin, &unknown);
+    assert!(s.client.is_authorized_market(&unknown));
+
+    // Removing a market revokes its authorization.
+    s.client.remove_market(&s.admin, &unknown);
+    assert!(!s.client.is_authorized_market(&unknown));
+    assert!(s.client.is_authorized_market(&s.market));
+}
+
 // ── Issue #1022: address timelock blocks execute_market_contract/execute_stakeholders ──
 
 /// `execute_market_contract` called before `effective_at` must return
@@ -345,6 +371,77 @@ fn distribute_fees_succeeds_with_shares_summing_to_10000() {
         600_000i128
     );
     assert_eq!(s.client.token_balance(&s.token), 0);
+}
+
+// ── Issue #1401: distribute_fees documented behavior ────────────────────────
+
+/// `distribute_fees` is admin-only: a non-admin caller is rejected with
+/// `Unauthorized` and no tokens move.
+#[test]
+fn distribute_fees_rejects_non_admin() {
+    let s = setup();
+    let a = Address::generate(&s.env);
+    let b = Address::generate(&s.env);
+    let stakeholders: Vec<(Address, u32)> =
+        soroban_sdk::vec![&s.env, (a.clone(), 4_000u32), (b.clone(), 6_000u32)];
+
+    s.client.propose_stakeholders(&s.admin, &stakeholders);
+    s.env.ledger().with_mut(|l| {
+        l.timestamp += ADDRESS_TIMELOCK_SECONDS + 1;
+    });
+    s.client.execute_stakeholders();
+
+    fund_treasury_via_fee(&s, 1_000_000i128);
+
+    let attacker = Address::generate(&s.env);
+    let err = s
+        .client
+        .try_distribute_fees(&attacker, &s.token)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, TreasuryError::Unauthorized);
+
+    let token_client = TokenClient::new(&s.env, &s.token);
+    assert_eq!(token_client.balance(&a), 0i128);
+    assert_eq!(token_client.balance(&b), 0i128);
+    assert_eq!(s.client.token_balance(&s.token), 1_000_000i128);
+}
+
+/// Each stakeholder receives `floor(balance * share_bps / 10_000)` and the
+/// integer-division dust remainder stays in the treasury balance, rolling
+/// into the next distribution.
+#[test]
+fn distribute_fees_floors_shares_and_keeps_dust_in_treasury() {
+    let s = setup();
+    let a = Address::generate(&s.env);
+    let b = Address::generate(&s.env);
+    let c = Address::generate(&s.env);
+    // 3_333 + 3_333 + 3_334 = 10_000 bps.
+    let stakeholders: Vec<(Address, u32)> = soroban_sdk::vec![
+        &s.env,
+        (a.clone(), 3_333u32),
+        (b.clone(), 3_333u32),
+        (c.clone(), 3_334u32),
+    ];
+
+    s.client.propose_stakeholders(&s.admin, &stakeholders);
+    s.env.ledger().with_mut(|l| {
+        l.timestamp += ADDRESS_TIMELOCK_SECONDS + 1;
+    });
+    s.client.execute_stakeholders();
+
+    // 1_000 stroops: floor(1_000 * 3_333 / 10_000) = 333, floor(1_000 * 3_334
+    // / 10_000) = 333 -> 999 distributed, 1 stroop of dust remains.
+    fund_treasury_via_fee(&s, 1_000i128);
+    s.client.distribute_fees(&s.admin, &s.token);
+
+    let token_client = TokenClient::new(&s.env, &s.token);
+    assert_eq!(token_client.balance(&a), 333i128);
+    assert_eq!(token_client.balance(&b), 333i128);
+    assert_eq!(token_client.balance(&c), 333i128);
+    // Dust remainder stays in the treasury balance for the next distribution.
+    assert_eq!(s.client.token_balance(&s.token), 1i128);
+    assert_eq!(token_client.balance(&s.treasury_id), 1i128);
 }
 
 // ── #1021: add_market / remove_market idempotency + admin-only guard ────────
@@ -598,6 +695,82 @@ fn withdraw_fees_rejects_non_admin_invalid_amount_and_overdraw_without_changing_
         assert_eq!(s.client.token_balance(&s.token), funded);
         assert_eq!(balance(&s.env, &s.token, &recipient), 0);
     }
+}
+
+// ── Issue #1399: set_market_contract admin-only registration ─────────────────
+
+/// `set_market_contract` is documented as an admin-only update/registration of
+/// the authorized market contract address: the admin registers a new market
+/// (idempotently), while a non-admin caller is rejected with `Unauthorized`
+/// and the registry is left untouched.
+#[test]
+fn set_market_contract_registers_market_for_admin_and_rejects_non_admin() {
+    let s = setup();
+    let new_market = Address::generate(&s.env);
+    let attacker = Address::generate(&s.env);
+
+    // Non-admin callers are rejected and nothing is registered.
+    let err = s
+        .client
+        .try_set_market_contract(&attacker, &new_market)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, TreasuryError::Unauthorized);
+    assert!(!s.client.is_authorized_market(&new_market));
+    assert_eq!(s.client.list_markets().len(), 1);
+
+    // The admin registers the new market; it becomes authorized.
+    s.client.set_market_contract(&s.admin, &new_market);
+    assert!(s.client.is_authorized_market(&new_market));
+    let markets = s.client.list_markets();
+    assert!(markets.contains(&new_market));
+    // The market registered at `initialize` is untouched.
+    assert!(markets.contains(&s.market));
+    assert_eq!(markets.len(), 2);
+
+    // Re-registering the same market is idempotent.
+    s.client.set_market_contract(&s.admin, &new_market);
+    let markets = s.client.list_markets();
+    let occurrences = markets.iter().filter(|m| m == &new_market).count();
+    assert_eq!(occurrences, 1);
+    assert_eq!(markets.len(), 2);
+}
+
+// ── Issue #1400: pause blocks collect_fee and withdraw_fees ──────────────────
+
+/// `pause` is documented to block both `collect_fee` and `withdraw_fees` with
+/// `ContractPaused` until `unpause` is called; neither call mutates state.
+#[test]
+fn pause_blocks_collect_fee_and_withdraw_fees() {
+    let s = setup();
+    let funded = 1_000i128;
+    fund_treasury_via_fee(&s, funded);
+
+    s.client.pause(&s.admin);
+
+    let recipient = Address::generate(&s.env);
+    let err = s
+        .client
+        .try_collect_fee(&s.market, &s.token, &1u32, &500i128)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, TreasuryError::ContractPaused);
+
+    let err = s
+        .client
+        .try_withdraw_fees(&s.admin, &s.token, &recipient, &100i128)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, TreasuryError::ContractPaused);
+
+    // Neither rejected call moved any tokens or changed the stored balance.
+    assert_eq!(s.client.token_balance(&s.token), funded);
+    assert_eq!(balance(&s.env, &s.token, &recipient), 0);
+
+    // Unpausing restores normal operation.
+    s.client.unpause(&s.admin);
+    s.client.collect_fee(&s.market, &s.token, &1u32, &500i128);
+    assert_eq!(s.client.token_balance(&s.token), funded + 500i128);
 }
 
 // ── Issue #1395: withdraw_fees documented behavior ───────────────────────────
