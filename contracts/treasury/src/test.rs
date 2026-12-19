@@ -536,3 +536,38 @@ fn withdraw_fees_rejects_non_admin_invalid_amount_and_overdraw_without_changing_
         assert_eq!(balance(&s.env, &s.token, &recipient), 0);
     }
 }
+
+// ── Issue #1395: withdraw_fees documented behavior ───────────────────────────
+
+/// `withdraw_fees` moves accumulated fees out of the treasury to the
+/// recipient address, decrementing the custodied balance by exactly the
+/// withdrawn amount, and rejects a non-admin caller with `Unauthorized`.
+#[test]
+fn withdraw_fees_transfers_accumulated_fees_to_recipient() {
+    let s = setup();
+    let funded = 5_000i128;
+    let amount = 2_000i128;
+    fund_treasury_via_fee(&s, funded);
+
+    let recipient = Address::generate(&s.env);
+    assert_eq!(balance(&s.env, &s.token, &recipient), 0);
+
+    s.client
+        .withdraw_fees(&s.admin, &s.token, &recipient, &amount);
+
+    // The recipient receives the withdrawn fees and the treasury's custodied
+    // balance drops by the same amount.
+    assert_eq!(balance(&s.env, &s.token, &recipient), amount);
+    assert_eq!(s.client.token_balance(&s.token), funded - amount);
+
+    // Failure path named by the docs: only the admin may withdraw.
+    let stranger = Address::generate(&s.env);
+    let err = s
+        .client
+        .try_withdraw_fees(&stranger, &s.token, &recipient, &amount)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, TreasuryError::Unauthorized);
+    assert_eq!(balance(&s.env, &s.token, &recipient), amount);
+    assert_eq!(s.client.token_balance(&s.token), funded - amount);
+}
