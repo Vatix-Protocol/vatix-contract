@@ -1020,6 +1020,39 @@ mod fee_rounding_invariants {
         }
     }
 
+    /// #1447: pins the documented behavior of
+    /// `prop_fee_rounding_zero_bps_is_always_zero` — at a zero fee rate,
+    /// `fee_amount` must always be exactly zero regardless of amount,
+    /// including near the `validate_amount_reasonable` ceiling
+    /// (`i128::MAX / 2`). Fails if zero-bps rounding stops returning zero.
+    #[test]
+    fn zero_bps_fee_is_always_zero_documented_behavior() {
+        let ceiling = validation::MAX_REASONABLE_AMOUNT;
+        let amounts = [
+            1i128,
+            2,
+            9_999,
+            10_000,
+            10_001,
+            123_456_789,
+            10_000_000_000,
+            ceiling - 10_000_000_000,
+            ceiling - 1,
+            ceiling,
+        ];
+
+        for amount in amounts {
+            validation::validate_collateral_amount(amount)
+                .expect("amount must be within the validated reasonable range");
+            let fee_amount = validation::calculate_fee(amount, 0i128)
+                .expect("calculate_fee must not error for valid inputs");
+            assert_eq!(
+                fee_amount, 0,
+                "expected fee_amount == 0 at 0 bps, got fee={fee_amount} for amount={amount}"
+            );
+        }
+    }
+
     /// #1444: pins the documented near-zero behavior of
     /// `prop_fee_rounding_near_zero_amount` — for amounts in 1..=1000 stroops
     /// the fee is always in `[0, amount]`, and at the smallest nonzero rate
@@ -1581,6 +1614,39 @@ mod deposit_withdraw_sequences {
         );
     }
 
+    /// #1448: pins the documented behavior of the `fee` helper — the fee the
+    /// model expects is computed independently of `calculate_fee` (a waived
+    /// user pays nothing; otherwise `amount * fee_bps / 10_000`). Fails if
+    /// `fee` is changed to delegate to `calculate_fee` or otherwise diverges
+    /// from the independent model.
+    #[test]
+    fn fee_helper_matches_independent_model() {
+        // Waived user: always zero, whatever the rate or amount.
+        for fee_bps in [0i128, 50, 500, 10_000] {
+            let h = Harness::new(fee_bps, true, false);
+            for amount in [0i128, 1, 9_999, 10_000, 123_456_789] {
+                assert_eq!(
+                    h.fee(amount),
+                    0,
+                    "waived user must pay no fee: amount={amount} bps={fee_bps}"
+                );
+            }
+        }
+
+        // Non-waived user: floor(amount * fee_bps / 10_000), computed inline.
+        for fee_bps in [0i128, 1, 50, 500, 2_500, 10_000] {
+            let h = Harness::new(fee_bps, false, false);
+            for amount in [0i128, 1, 9_999, 10_000, 10_001, 123_456_789] {
+                let expected = amount * fee_bps / 10_000;
+                assert_eq!(
+                    h.fee(amount),
+                    expected,
+                    "fee helper diverged from independent model: amount={amount} bps={fee_bps}"
+                );
+            }
+        }
+    }
+
     /// Deterministic coverage for invariant 10 (#1108): a waived user
     /// withdrawing their entire available balance in one call succeeds, pays
     /// no fee, and leaves the position/market/user balances exactly as the
@@ -1601,6 +1667,47 @@ mod deposit_withdraw_sequences {
         assert_eq!(h.token.balance(&h.user), USER_FUNDS);
         assert_eq!(h.token.balance(&h.market_addr), 0);
         // No fee was ever routed to the treasury for a waived user.
+        let treasury = h.treasury.as_ref().unwrap();
+        assert_eq!(h.token.balance(treasury), 0);
+        assert_eq!(TreasuryContractClient::new(&h.env, treasury).total_collected(), 0);
+        // Fully drained: even one stroop more now fails closed.
+        assert_eq!(h.try_withdraw(1), Err(ContractError::InsufficientCollateral));
+    }
+
+    /// #1450: pins the documented behavior of
+    /// `waived_user_withdraws_full_available_balance_deterministic` — a waived
+    /// user withdrawing their entire available balance in one call succeeds,
+    /// pays no fee, and leaves the position/market/user balances exactly as
+    /// the model predicts. Fails if that behavior is removed.
+    #[test]
+    fn waived_user_full_available_withdraw_matches_model() {
+        let h = Harness::new(500, true, true);
+        let deposit = 250_000i128;
+        h.client.deposit_collateral(&h.user, &h.market_id, &deposit);
+        h.skip_cooldown();
+
+        // Model predictions before the withdrawal.
+        let mut model = Model { user: USER_FUNDS, ..Model::default() };
+        model.deposited = deposit;
+        model.user -= deposit;
+        model.market += deposit;
+        check_invariants(&h, &model).unwrap();
+
+        // Full available balance, fee-free despite a non-zero fee_bps and a
+        // registered treasury, is withdrawable in a single call.
+        let fee = h.fee(deposit);
+        assert_eq!(fee, 0, "waived user must pay no fee");
+        assert_eq!(h.try_withdraw(deposit), Ok(()));
+
+        // Model predictions after the withdrawal: no fee is deducted or routed.
+        model.deposited -= deposit + fee;
+        model.user += deposit;
+        model.market -= deposit;
+        check_invariants(&h, &model).unwrap();
+
+        assert_eq!(h.position().total_deposited, 0);
+        assert_eq!(h.token.balance(&h.user), USER_FUNDS);
+        assert_eq!(h.token.balance(&h.market_addr), 0);
         let treasury = h.treasury.as_ref().unwrap();
         assert_eq!(h.token.balance(treasury), 0);
         assert_eq!(TreasuryContractClient::new(&h.env, treasury).total_collected(), 0);
