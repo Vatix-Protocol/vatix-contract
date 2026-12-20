@@ -1071,6 +1071,118 @@ mod tests {
         );
     }
 
+    /// #1464: `verify_market_outcome_v2` is documented to reject a
+    /// `passphrase_hash` for any other network before dispatching. Pin that
+    /// a V2 proof is only accepted with the current network's hash, and that
+    /// presenting another network's hash (or a proof signed for another
+    /// network) is rejected on every Ed25519-backed dispatch arm.
+    #[test]
+    fn test_verify_market_outcome_v2_rejects_other_network_passphrase_hash() {
+        use ed25519_dalek::{Signer, SigningKey};
+        use rand::rngs::OsRng;
+
+        let env = Env::default();
+        let contract_id = env.register(crate::MarketContract, ());
+        env.ledger().set_timestamp(100);
+
+        let current_network: BytesN<32> = env.ledger().network_id();
+        let mut other_bytes = current_network.to_array();
+        other_bytes[0] ^= 0xFF;
+        let other_network = BytesN::from_array(&env, &other_bytes);
+        assert_ne!(current_network, other_network);
+
+        let market_id = 7u32;
+        let outcome = true;
+        let valid_until = 1_000u64;
+        let epoch = 2u32;
+
+        // Proof signed for the current network.
+        let (pubkey, proof) = generate_keypair_and_sign_v2(
+            &env,
+            &current_network,
+            market_id,
+            outcome,
+            valid_until,
+            epoch,
+        );
+        let market = make_market(&env, pubkey);
+
+        // Proof signed for another network.
+        let other_key = SigningKey::generate(&mut OsRng);
+        let other_msg = construct_oracle_message_v2(
+            &env,
+            &other_network,
+            market_id,
+            outcome,
+            valid_until,
+            epoch,
+        );
+        let other_proof = BytesN::from_array(
+            &env,
+            &other_key.sign(other_msg.to_array().as_slice()).to_bytes(),
+        );
+        let other_market = make_market(
+            &env,
+            BytesN::from_array(&env, &other_key.verifying_key().to_bytes()),
+        );
+
+        env.as_contract(&contract_id, || {
+            for adapter in [
+                AdapterType::Ed25519,
+                AdapterType::Reflector,
+                AdapterType::Pyth,
+            ] {
+                // Current network hash + matching proof: accepted.
+                assert_eq!(
+                    verify_market_outcome_v2(
+                        &env,
+                        &current_network,
+                        market_id,
+                        &market,
+                        adapter.clone(),
+                        outcome,
+                        valid_until,
+                        epoch,
+                        &proof,
+                    ),
+                    Ok(())
+                );
+
+                // Another network's hash with the same proof: rejected.
+                assert_eq!(
+                    verify_market_outcome_v2(
+                        &env,
+                        &other_network,
+                        market_id,
+                        &market,
+                        adapter.clone(),
+                        outcome,
+                        valid_until,
+                        epoch,
+                        &proof,
+                    ),
+                    Err(ContractError::InvalidSignature)
+                );
+
+                // A proof signed for another network cannot be replayed here.
+                assert_eq!(
+                    verify_market_outcome_v2(
+                        &env,
+                        &current_network,
+                        market_id,
+                        &other_market,
+                        adapter.clone(),
+                        outcome,
+                        valid_until,
+                        epoch,
+                        &other_proof,
+                    ),
+                    Err(ContractError::InvalidSignature)
+                );
+            }
+        });
+    }
+
     /// Export a deterministic test vector so the backend signer can validate
     /// its keccak256 + Ed25519 implementation against the on-chain format.
     ///
@@ -1469,6 +1581,93 @@ mod threshold_tests {
         assert_eq!(
             verify_threshold_signatures(&env, 10, true, &signers, &sigs, 1),
             Err(ContractError::InvalidSignature)
+        );
+    }
+
+    /// #1465: pin `verify_threshold_signatures`'s documented contract:
+    /// `signatures` is a parallel slice aligned with `signers`; zeroed-out
+    /// entries count as failures but do not abort the loop; `Ok(())` only when
+    /// the verified count meets `quorum`; empty `signers` / zero `quorum` are
+    /// `UnauthorizedOracle`, too few valid signatures is `InvalidSignature`.
+    #[test]
+    fn threshold_documented_behavior() {
+        let env = Env::default();
+        let market_id = 5u32;
+        let outcome = true;
+        let zero_sig = BytesN::from_array(&env, &[0u8; 64]);
+
+        let (pk1, sig1) = sign(&env, market_id, outcome);
+        let (pk2, sig2) = sign(&env, market_id, outcome);
+        let (pk3, sig3) = sign(&env, market_id, outcome);
+
+        let mut signers: Vec<BytesN<32>> = Vec::new(&env);
+        signers.push_back(pk1);
+        signers.push_back(pk2);
+        signers.push_back(pk3);
+
+        // Zeroed entry FIRST: it is counted as a failure but must not abort
+        // the loop, so the two later valid signatures still meet quorum 2.
+        let mut sigs: Vec<BytesN<64>> = Vec::new(&env);
+        sigs.push_back(zero_sig.clone());
+        sigs.push_back(sig2.clone());
+        sigs.push_back(sig3.clone());
+        assert_eq!(
+            verify_threshold_signatures(&env, market_id, outcome, &signers, &sigs, 2),
+            Ok(())
+        );
+
+        // Same set, quorum 3: only 2 verify, so the count falls short.
+        assert_eq!(
+            verify_threshold_signatures(&env, market_id, outcome, &signers, &sigs, 3),
+            Err(ContractError::InvalidSignature)
+        );
+
+        // All three valid meets quorum 3 (count == quorum is enough).
+        let mut all_sigs: Vec<BytesN<64>> = Vec::new(&env);
+        all_sigs.push_back(sig1.clone());
+        all_sigs.push_back(sig2.clone());
+        all_sigs.push_back(sig3.clone());
+        assert_eq!(
+            verify_threshold_signatures(&env, market_id, outcome, &signers, &all_sigs, 3),
+            Ok(())
+        );
+
+        // Parallel alignment: signatures[i] must come from signers[i]. The
+        // same valid signatures, misaligned, do not count.
+        let mut misaligned: Vec<BytesN<64>> = Vec::new(&env);
+        misaligned.push_back(sig2);
+        misaligned.push_back(sig3);
+        misaligned.push_back(sig1);
+        assert_eq!(
+            verify_threshold_signatures(&env, market_id, outcome, &signers, &misaligned, 1),
+            Err(ContractError::InvalidSignature)
+        );
+
+        // Signatures are bound to market_id: another market's id fails.
+        assert_eq!(
+            verify_threshold_signatures(&env, market_id + 1, outcome, &signers, &all_sigs, 1),
+            Err(ContractError::InvalidSignature)
+        );
+
+        // All entries zeroed: every one is a failure, quorum unmet.
+        let mut zeroed: Vec<BytesN<64>> = Vec::new(&env);
+        zeroed.push_back(zero_sig.clone());
+        zeroed.push_back(zero_sig.clone());
+        zeroed.push_back(zero_sig);
+        assert_eq!(
+            verify_threshold_signatures(&env, market_id, outcome, &signers, &zeroed, 1),
+            Err(ContractError::InvalidSignature)
+        );
+
+        // Documented errors: empty signers / zero quorum are UnauthorizedOracle.
+        let empty_signers: Vec<BytesN<32>> = Vec::new(&env);
+        assert_eq!(
+            verify_threshold_signatures(&env, market_id, outcome, &empty_signers, &all_sigs, 1),
+            Err(ContractError::UnauthorizedOracle)
+        );
+        assert_eq!(
+            verify_threshold_signatures(&env, market_id, outcome, &signers, &all_sigs, 0),
+            Err(ContractError::UnauthorizedOracle)
         );
     }
 }
