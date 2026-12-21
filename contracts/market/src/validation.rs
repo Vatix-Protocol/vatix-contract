@@ -947,4 +947,84 @@ mod tests {
             );
         }
     }
+
+    /// #1451: `validate_collateral_amount` is the withdrawal check and enforces
+    /// no minimum: any positive amount within `MAX_REASONABLE_AMOUNT` passes,
+    /// even below `MIN_DEPOSIT_AMOUNT` (which only deposits enforce).
+    /// Non-positive and oversized amounts fail with `InvalidQuantity`.
+    #[test]
+    fn test_validate_collateral_amount_documented_behavior() {
+        // No minimum: tiny and sub-deposit-minimum amounts are accepted.
+        assert!(validate_collateral_amount(1).is_ok());
+        assert!(validate_collateral_amount(MIN_DEPOSIT_AMOUNT - 1).is_ok());
+        // The same sub-minimum amount is rejected by the deposit check,
+        // proving the minimum lives there and not in the collateral check.
+        assert_eq!(
+            validate_deposit_amount(MIN_DEPOSIT_AMOUNT - 1),
+            Err(ContractError::BelowMinDeposit)
+        );
+        assert!(validate_collateral_amount(MAX_REASONABLE_AMOUNT).is_ok());
+
+        // Failure paths.
+        assert_eq!(
+            validate_collateral_amount(0),
+            Err(ContractError::InvalidQuantity)
+        );
+        assert_eq!(
+            validate_collateral_amount(-1),
+            Err(ContractError::InvalidQuantity)
+        );
+        assert_eq!(
+            validate_collateral_amount(MAX_REASONABLE_AMOUNT + 1),
+            Err(ContractError::InvalidQuantity)
+        );
+    }
+
+    /// #1452: `validate_cancelable` permits cancellation only while the market
+    /// is `Active`; a resolved market fails with `MarketAlreadyResolved` and an
+    /// already-canceled market fails with `MarketNotActive`.
+    #[test]
+    fn test_validate_cancelable_documented_behavior() {
+        assert_eq!(validate_cancelable(&MarketStatus::Active), Ok(()));
+        assert_eq!(
+            validate_cancelable(&MarketStatus::Resolved),
+            Err(ContractError::MarketAlreadyResolved)
+        );
+        assert_eq!(
+            validate_cancelable(&MarketStatus::Canceled),
+            Err(ContractError::MarketNotActive)
+        );
+    }
+
+    /// #1453: `validate_fee_rate_bps` accepts the inclusive 0–10_000 bps range
+    /// (0%–100%) and rejects anything outside it with `InvalidPrice`.
+    #[test]
+    fn test_validate_fee_rate_bps_documented_behavior() {
+        // Inclusive bounds and an interior value are accepted.
+        assert_eq!(validate_fee_rate_bps(0), Ok(()));
+        assert_eq!(validate_fee_rate_bps(5_000), Ok(()));
+        assert_eq!(validate_fee_rate_bps(10_000), Ok(()));
+
+        // Just outside either bound, and the extremes, are rejected.
+        for bad in [-1, 10_001, i128::MIN, i128::MAX] {
+            assert_eq!(validate_fee_rate_bps(bad), Err(ContractError::InvalidPrice));
+        }
+    }
+
+    /// #1454: `require_initialized` rejects calls with `Unauthorized` while the
+    /// contract has no admin set, and passes once an admin is stored.
+    #[test]
+    fn test_require_initialized_documented_behavior() {
+        let env = soroban_sdk::Env::default();
+        let contract_id = env.register(crate::MarketContract, ());
+        let admin = Address::generate(&env);
+        env.as_contract(&contract_id, || {
+            // Failure path: no admin set yet.
+            assert_eq!(require_initialized(&env), Err(ContractError::Unauthorized));
+
+            // Once an admin is stored the guard passes.
+            crate::storage::set_admin(&env, &admin);
+            assert_eq!(require_initialized(&env), Ok(()));
+        });
+    }
 }
