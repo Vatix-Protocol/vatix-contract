@@ -889,6 +889,59 @@ mod tests {
         });
     }
 
+    /// #1455: `require_emergency_mode_allows` permits the call only when the
+    /// current emergency mode is in `allowed_modes`, and otherwise rejects it
+    /// with `ContractError::EmergencyModeActive`.
+    #[test]
+    fn test_require_emergency_mode_allows_documented_behavior() {
+        let env = soroban_sdk::Env::default();
+        let contract_id = env.register(crate::MarketContract, ());
+        // The documented example: allow only in Normal or TradingHalted.
+        let settle_allowed = [EmergencyMode::Normal, EmergencyMode::TradingHalted];
+        let all_modes = [
+            EmergencyMode::Normal,
+            EmergencyMode::TradingHalted,
+            EmergencyMode::SettleOnly,
+            EmergencyMode::GlobalFreeze,
+        ];
+
+        env.as_contract(&contract_id, || {
+            // An unset mode is Normal, which the example allows.
+            assert!(require_emergency_mode_allows(&env, &settle_allowed).is_ok());
+
+            for mode in all_modes.iter() {
+                crate::storage::set_emergency_mode(&env, mode);
+
+                let expected = if settle_allowed.contains(mode) {
+                    Ok(())
+                } else {
+                    Err(ContractError::EmergencyModeActive)
+                };
+                assert_eq!(
+                    require_emergency_mode_allows(&env, &settle_allowed),
+                    expected,
+                    "mode {:?} with the Normal/TradingHalted allow-list",
+                    mode
+                );
+
+                // A set holding only the current mode allows the call.
+                assert!(
+                    require_emergency_mode_allows(&env, core::slice::from_ref(mode)).is_ok(),
+                    "mode {:?} must be allowed when it is the only allowed mode",
+                    mode
+                );
+
+                // An empty set rejects the call in every mode.
+                assert_eq!(
+                    require_emergency_mode_allows(&env, &[]),
+                    Err(ContractError::EmergencyModeActive),
+                    "mode {:?} with an empty allow-list",
+                    mode
+                );
+            }
+        });
+    }
+
     #[test]
     fn test_validate_metadata_uri_none_passes() {
         let uri: Option<String> = None;

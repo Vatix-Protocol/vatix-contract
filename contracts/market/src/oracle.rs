@@ -1277,6 +1277,168 @@ mod tests {
         let result = verify_oracle_signature(&env, market_id, outcome, &sig_bytes, &pubkey);
         assert_eq!(result, Err(ContractError::InvalidSignature));
     }
+
+    /// #1459: `verify_ed25519_safe` verifies in pure Rust and reports every
+    /// failure as `false` instead of trapping the host. It returns `false`
+    /// when the pubkey is not a valid curve point, or when the signature does
+    /// not verify against `message`. Calling the host's `ed25519_verify`
+    /// instead would trap on the failure cases, so this test would panic.
+    #[test]
+    fn test_verify_ed25519_safe_documented_behavior() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let env = Env::default();
+        // Fixed seed keeps the test deterministic.
+        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+        let pubkey = BytesN::from_array(&env, &signing_key.verifying_key().to_bytes());
+        let message = construct_oracle_message(&env, 1u32, true);
+        let signature = BytesN::from_array(
+            &env,
+            &signing_key.sign(message.to_array().as_slice()).to_bytes(),
+        );
+
+        // Valid signature over `message` verifies.
+        assert!(verify_ed25519_safe(&pubkey, &message, &signature));
+
+        // Signature does not verify against a different message: `false`, no trap.
+        let other_message = construct_oracle_message(&env, 1u32, false);
+        assert!(!verify_ed25519_safe(&pubkey, &other_message, &signature));
+
+        // Tampered signature bytes: `false`, no trap.
+        let mut tampered = signature.to_array();
+        tampered[0] ^= 0x01;
+        assert!(!verify_ed25519_safe(
+            &pubkey,
+            &message,
+            &BytesN::from_array(&env, &tampered)
+        ));
+
+        // All-zero signature: `false`, no trap.
+        assert!(!verify_ed25519_safe(
+            &pubkey,
+            &message,
+            &BytesN::from_array(&env, &[0u8; 64])
+        ));
+
+        // Correct signature checked under a different (valid) key: `false`.
+        let other_key = SigningKey::from_bytes(&[9u8; 32]);
+        let other_pubkey = BytesN::from_array(&env, &other_key.verifying_key().to_bytes());
+        assert!(!verify_ed25519_safe(&other_pubkey, &message, &signature));
+
+        // Pubkey that does not decode to a valid curve point: `false`, no trap.
+        // y = 2 has no matching x on edwards25519, so decompression fails.
+        let mut off_curve = [0u8; 32];
+        off_curve[0] = 2;
+        assert!(
+            VerifyingKey::from_bytes(&off_curve).is_err(),
+            "precondition: test key must be off-curve"
+        );
+        assert!(!verify_ed25519_safe(
+            &BytesN::from_array(&env, &off_curve),
+            &message,
+            &signature
+        ));
+    }
+
+    /// #1458: `hash_oracle_preimage_checked` returns `keccak256(preimage)`
+    /// for a preimage of exactly `ORACLE_PREIMAGE_LEN` bytes, and rejects any
+    /// other length with `ContractError::InvalidSignature` instead of hashing
+    /// it or panicking.
+    #[test]
+    fn test_hash_oracle_preimage_checked_documented_behavior() {
+        let env = Env::default();
+
+        // Exact width, arbitrary content: hashed with keccak256 as is.
+        let exact = Bytes::from_slice(&env, &[0x5Au8; ORACLE_PREIMAGE_LEN]);
+        let expected: BytesN<32> = env.crypto().keccak256(&exact).into();
+        assert_eq!(hash_oracle_preimage_checked(&env, &exact), Ok(expected));
+
+        // Failure path: every length other than ORACLE_PREIMAGE_LEN is rejected.
+        for len in [
+            0usize,
+            1,
+            ORACLE_PREIMAGE_LEN - 1,
+            ORACLE_PREIMAGE_LEN + 1,
+            // A V2-width preimage is not a valid V1 preimage either.
+            ORACLE_PREIMAGE_LEN_V2,
+        ] {
+            let raw = std::vec![0x5Au8; len];
+            let preimage = Bytes::from_slice(&env, &raw);
+            assert_eq!(
+                hash_oracle_preimage_checked(&env, &preimage),
+                Err(ContractError::InvalidSignature),
+                "preimage of {} bytes must be rejected",
+                len
+            );
+        }
+    }
+
+    /// #1457: `construct_oracle_message_v2` returns
+    /// `keccak256(VATIX_ORACLE_V2 || network_passphrase_hash || market_id_be
+    /// || outcome_byte || valid_until_be || epoch_be)`, with the documented
+    /// field widths and big-endian integer encodings. The expected preimage is
+    /// built by hand here, separately from `build_oracle_preimage_v2`.
+    #[test]
+    fn test_construct_oracle_message_v2_documented_behavior() {
+        let env = Env::default();
+        let passphrase = [0xC3u8; 32];
+        let passphrase_hash = BytesN::from_array(&env, &passphrase);
+        // Values with distinct bytes, so a little-endian encoding would differ.
+        let market_id = 0x0102_0304u32;
+        let valid_until = 0x1112_1314_1516_1718u64;
+        let epoch = 0x2122_2324u32;
+
+        let expected_for = |outcome_byte: u8| -> BytesN<32> {
+            let mut raw = std::vec::Vec::new();
+            raw.extend_from_slice(b"VATIX_ORACLE_V2"); // 15 bytes
+            raw.extend_from_slice(&passphrase); // 32 bytes
+            raw.extend_from_slice(&[0x01, 0x02, 0x03, 0x04]); // market_id, BE
+            raw.push(outcome_byte); // 1 byte
+            raw.extend_from_slice(&[0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18]); // valid_until, BE
+            raw.extend_from_slice(&[0x21, 0x22, 0x23, 0x24]); // epoch, BE
+            assert_eq!(raw.len(), 15 + 32 + 4 + 1 + 8 + 4);
+            env.crypto()
+                .keccak256(&Bytes::from_slice(&env, &raw))
+                .into()
+        };
+
+        let msg = |hash: &BytesN<32>, id: u32, outcome: bool, until: u64, ep: u32| {
+            construct_oracle_message_v2(&env, hash, id, outcome, until, ep)
+        };
+
+        // YES encodes as 0x01, NO as 0x00.
+        assert_eq!(
+            msg(&passphrase_hash, market_id, true, valid_until, epoch),
+            expected_for(0x01)
+        );
+        assert_eq!(
+            msg(&passphrase_hash, market_id, false, valid_until, epoch),
+            expected_for(0x00)
+        );
+
+        // Every field is bound into the message: changing any one changes it.
+        let base = msg(&passphrase_hash, market_id, true, valid_until, epoch);
+        let other_network = BytesN::from_array(&env, &[0xC4u8; 32]);
+        assert_ne!(
+            base,
+            msg(&other_network, market_id, true, valid_until, epoch)
+        );
+        assert_ne!(
+            base,
+            msg(&passphrase_hash, market_id + 1, true, valid_until, epoch)
+        );
+        assert_ne!(
+            base,
+            msg(&passphrase_hash, market_id, true, valid_until + 1, epoch)
+        );
+        assert_ne!(
+            base,
+            msg(&passphrase_hash, market_id, true, valid_until, epoch + 1)
+        );
+
+        // The V2 domain separator keeps it distinct from the V1 message.
+        assert_ne!(base, construct_oracle_message(&env, market_id, true));
+    }
 }
 
 #[cfg(test)]
