@@ -1551,6 +1551,335 @@ mod tests {
         // The V2 domain separator keeps it distinct from the V1 message.
         assert_ne!(base, construct_oracle_message(&env, market_id, true));
     }
+
+    /// #1456: `construct_oracle_message` returns
+    /// `keccak256(VATIX_ORACLE_V1 || market_id_be || outcome_byte)`, with a
+    /// 4-byte big-endian market id and `0x01` = YES / `0x00` = NO. The
+    /// expected preimage is built by hand here, separately from
+    /// `build_oracle_preimage`.
+    #[test]
+    fn test_construct_oracle_message_documented_behavior() {
+        let env = Env::default();
+        // Distinct bytes, so a little-endian encoding would differ.
+        let market_id = 0x0102_0304u32;
+
+        let hash = |raw: &[u8]| -> BytesN<32> {
+            env.crypto()
+                .keccak256(&Bytes::from_slice(&env, raw))
+                .into()
+        };
+        let expected_for = |id_bytes: [u8; 4], outcome_byte: u8| -> BytesN<32> {
+            let mut raw = std::vec::Vec::new();
+            raw.extend_from_slice(b"VATIX_ORACLE_V1"); // 15 bytes
+            raw.extend_from_slice(&id_bytes); // 4 bytes
+            raw.push(outcome_byte); // 1 byte
+            assert_eq!(raw.len(), 15 + 4 + 1);
+            hash(&raw)
+        };
+
+        // YES encodes as 0x01, NO as 0x00, market id as big-endian.
+        let yes = construct_oracle_message(&env, market_id, true);
+        let no = construct_oracle_message(&env, market_id, false);
+        assert_eq!(yes, expected_for([0x01, 0x02, 0x03, 0x04], 0x01));
+        assert_eq!(no, expected_for([0x01, 0x02, 0x03, 0x04], 0x00));
+
+        // Failure path: any other encoding does not produce the signed message.
+        // Little-endian market id:
+        assert_ne!(yes, expected_for([0x04, 0x03, 0x02, 0x01], 0x01));
+        // Missing domain separator (the legacy, unseparated preimage):
+        assert_ne!(yes, hash(&[0x01, 0x02, 0x03, 0x04, 0x01]));
+        // V2 tag in place of the V1 tag:
+        let mut v2_tagged = std::vec::Vec::new();
+        v2_tagged.extend_from_slice(b"VATIX_ORACLE_V2");
+        v2_tagged.extend_from_slice(&[0x01, 0x02, 0x03, 0x04, 0x01]);
+        assert_ne!(yes, hash(&v2_tagged));
+
+        // Boundary market ids follow the same layout.
+        assert_eq!(
+            construct_oracle_message(&env, 0, true),
+            expected_for([0x00, 0x00, 0x00, 0x00], 0x01)
+        );
+        assert_eq!(
+            construct_oracle_message(&env, u32::MAX, false),
+            expected_for([0xFF, 0xFF, 0xFF, 0xFF], 0x00)
+        );
+    }
+
+    /// #1460: `verify_oracle_signature` accepts a signature over
+    /// `construct_oracle_message(env, market_id, outcome)` and reports every
+    /// signature that does not verify against it as
+    /// `ContractError::InvalidSignature`. Verification runs in pure Rust, so
+    /// an invalid signature (or an off-curve key) is a typed error rather than
+    /// a host trap: calling the host's `ed25519_verify` instead would panic
+    /// here. Also pins the documented `UnauthorizedOracle` failure paths.
+    #[test]
+    fn test_verify_oracle_signature_documented_behavior() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let env = Env::default();
+        let contract_id = env.register(crate::MarketContract, ());
+        let market_id = 11u32;
+        let outcome = true;
+
+        // Fixed seed keeps the test deterministic.
+        let signing_key = SigningKey::from_bytes(&[3u8; 32]);
+        let pubkey = BytesN::from_array(&env, &signing_key.verifying_key().to_bytes());
+        let sign = |msg: &[u8]| BytesN::from_array(&env, &signing_key.sign(msg).to_bytes());
+        let signature = sign(
+            construct_oracle_message(&env, market_id, outcome)
+                .to_array()
+                .as_slice(),
+        );
+
+        env.as_contract(&contract_id, || {
+            // Signature over construct_oracle_message verifies.
+            assert_eq!(
+                verify_oracle_signature(&env, market_id, outcome, &signature, &pubkey),
+                Ok(())
+            );
+
+            // Signed over a different message: the other outcome, another
+            // market, or the V2 message for the same fields.
+            for (id, out) in [(market_id, !outcome), (market_id + 1, outcome)] {
+                assert_eq!(
+                    verify_oracle_signature(&env, id, out, &signature, &pubkey),
+                    Err(ContractError::InvalidSignature)
+                );
+            }
+            let v2_sig = sign(
+                construct_oracle_message_v2(
+                    &env,
+                    &BytesN::from_array(&env, &[0u8; 32]),
+                    market_id,
+                    outcome,
+                    0,
+                    0,
+                )
+                .to_array()
+                .as_slice(),
+            );
+            assert_eq!(
+                verify_oracle_signature(&env, market_id, outcome, &v2_sig, &pubkey),
+                Err(ContractError::InvalidSignature)
+            );
+
+            // Tampered and all-zero signatures: typed error, no trap.
+            let mut tampered = signature.to_array();
+            tampered[63] ^= 0x01;
+            assert_eq!(
+                verify_oracle_signature(
+                    &env,
+                    market_id,
+                    outcome,
+                    &BytesN::from_array(&env, &tampered),
+                    &pubkey
+                ),
+                Err(ContractError::InvalidSignature)
+            );
+            assert_eq!(
+                verify_oracle_signature(
+                    &env,
+                    market_id,
+                    outcome,
+                    &BytesN::from_array(&env, &[0u8; 64]),
+                    &pubkey
+                ),
+                Err(ContractError::InvalidSignature)
+            );
+
+            // Right signature, wrong (valid) key: typed error.
+            let other_key = SigningKey::from_bytes(&[4u8; 32]);
+            let other_pubkey = BytesN::from_array(&env, &other_key.verifying_key().to_bytes());
+            assert_eq!(
+                verify_oracle_signature(&env, market_id, outcome, &signature, &other_pubkey),
+                Err(ContractError::InvalidSignature)
+            );
+
+            // Key that does not decode to a curve point: typed error, no trap.
+            let mut off_curve = [0u8; 32];
+            off_curve[0] = 2;
+            assert!(
+                VerifyingKey::from_bytes(&off_curve).is_err(),
+                "precondition: test key must be off-curve"
+            );
+            assert_eq!(
+                verify_oracle_signature(
+                    &env,
+                    market_id,
+                    outcome,
+                    &signature,
+                    &BytesN::from_array(&env, &off_curve)
+                ),
+                Err(ContractError::InvalidSignature)
+            );
+
+            // Zero key is unauthorised.
+            assert_eq!(
+                verify_oracle_signature(
+                    &env,
+                    market_id,
+                    outcome,
+                    &signature,
+                    &BytesN::from_array(&env, &[0u8; 32])
+                ),
+                Err(ContractError::UnauthorizedOracle)
+            );
+
+            // Fail-closed: once adapters are enabled, even a valid signature
+            // is rejected.
+            crate::storage::enable_oracle_adapters(&env);
+            assert_eq!(
+                verify_oracle_signature(&env, market_id, outcome, &signature, &pubkey),
+                Err(ContractError::UnauthorizedOracle)
+            );
+        });
+    }
+
+    /// #1461: `validate_oracle_authorization` accepts only a pubkey that
+    /// matches `market.oracle_pubkey` exactly, and returns
+    /// `ContractError::UnauthorizedOracle` for anything else.
+    #[test]
+    fn test_validate_oracle_authorization_documented_behavior() {
+        let env = Env::default();
+        let mut key = [0u8; 32];
+        for (i, b) in key.iter_mut().enumerate() {
+            *b = i as u8 + 1;
+        }
+        let oracle_pubkey = BytesN::from_array(&env, &key);
+        let market = make_market(&env, oracle_pubkey.clone());
+
+        // Exact match is authorised (an equal key built separately, too).
+        assert_eq!(validate_oracle_authorization(&market, &oracle_pubkey), Ok(()));
+        assert_eq!(
+            validate_oracle_authorization(&market, &BytesN::from_array(&env, &key)),
+            Ok(())
+        );
+
+        // Failure path: a key differing in any single byte is rejected.
+        for i in [0usize, 15, 31] {
+            let mut near = key;
+            near[i] ^= 0x01;
+            assert_eq!(
+                validate_oracle_authorization(&market, &BytesN::from_array(&env, &near)),
+                Err(ContractError::UnauthorizedOracle),
+                "key differing at byte {} must be rejected",
+                i
+            );
+        }
+
+        // The zero key, and the same bytes reversed, are rejected.
+        assert_eq!(
+            validate_oracle_authorization(&market, &BytesN::from_array(&env, &[0u8; 32])),
+            Err(ContractError::UnauthorizedOracle)
+        );
+        let mut reversed = key;
+        reversed.reverse();
+        assert_eq!(
+            validate_oracle_authorization(&market, &BytesN::from_array(&env, &reversed)),
+            Err(ContractError::UnauthorizedOracle)
+        );
+
+        // Authorisation follows the market: this oracle's key does not
+        // authorise a market configured with a different key.
+        let other_market = make_market(&env, BytesN::from_array(&env, &[0xAAu8; 32]));
+        assert_eq!(
+            validate_oracle_authorization(&other_market, &oracle_pubkey),
+            Err(ContractError::UnauthorizedOracle)
+        );
+    }
+
+    /// #1462: `verify_market_outcome` dispatches on the adapter type:
+    /// - `Ed25519` verifies `proof` against the market's `oracle_pubkey`.
+    /// - `Reflector` / `Pyth` with the adapter disabled (the default) fall back
+    ///   to that same Ed25519 check over `construct_oracle_message`.
+    /// - `Reflector` / `Pyth` explicitly enabled fail closed, even for a proof
+    ///   the fallback would accept.
+    #[test]
+    fn test_verify_market_outcome_documented_behavior() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let env = Env::default();
+        let contract_id = env.register(crate::MarketContract, ());
+        let market_id = 21u32;
+        let outcome = false;
+
+        let signing_key = SigningKey::from_bytes(&[5u8; 32]);
+        let other_key = SigningKey::from_bytes(&[6u8; 32]);
+        let message = construct_oracle_message(&env, market_id, outcome);
+        let proof = BytesN::from_array(
+            &env,
+            &signing_key.sign(message.to_array().as_slice()).to_bytes(),
+        );
+        let market = make_market(
+            &env,
+            BytesN::from_array(&env, &signing_key.verifying_key().to_bytes()),
+        );
+        let wrong_key_market = make_market(
+            &env,
+            BytesN::from_array(&env, &other_key.verifying_key().to_bytes()),
+        );
+
+        env.as_contract(&contract_id, || {
+            for adapter in [AdapterType::Ed25519, AdapterType::Reflector, AdapterType::Pyth] {
+                // Valid proof against the market's oracle_pubkey.
+                assert_eq!(
+                    verify_market_outcome(&env, market_id, &market, adapter.clone(), outcome, &proof),
+                    Ok(()),
+                    "{:?} must accept a valid Ed25519 proof",
+                    adapter
+                );
+                // Failure path: the key checked is the market's, not the signer's.
+                assert_eq!(
+                    verify_market_outcome(
+                        &env,
+                        market_id,
+                        &wrong_key_market,
+                        adapter.clone(),
+                        outcome,
+                        &proof
+                    ),
+                    Err(ContractError::InvalidSignature),
+                    "{:?} must check against market.oracle_pubkey",
+                    adapter
+                );
+                // Failure path: the proof must cover this outcome and market.
+                assert_eq!(
+                    verify_market_outcome(&env, market_id, &market, adapter.clone(), !outcome, &proof),
+                    Err(ContractError::InvalidSignature)
+                );
+                assert_eq!(
+                    verify_market_outcome(&env, market_id + 1, &market, adapter.clone(), outcome, &proof),
+                    Err(ContractError::InvalidSignature)
+                );
+            }
+
+            // Pyth explicitly enabled: fails closed with UnauthorizedOracle,
+            // even for the proof accepted above.
+            crate::storage::set_adapter_enabled(&env, &AdapterType::Pyth, true);
+            assert_eq!(
+                verify_market_outcome(&env, market_id, &market, AdapterType::Pyth, outcome, &proof),
+                Err(ContractError::UnauthorizedOracle)
+            );
+
+            // Reflector explicitly enabled: never resolves via the Ed25519
+            // fallback. Without the on-chain adapter compiled in it fails
+            // closed with UnauthorizedOracle; with it compiled in, a market
+            // that has no adapter config fails with OraclePriceUnavailable.
+            crate::storage::set_adapter_enabled(&env, &AdapterType::Reflector, true);
+            let reflector =
+                verify_market_outcome(&env, market_id, &market, AdapterType::Reflector, outcome, &proof);
+            #[cfg(not(feature = "oracle-adapter"))]
+            assert_eq!(reflector, Err(ContractError::UnauthorizedOracle));
+            #[cfg(feature = "oracle-adapter")]
+            assert_eq!(reflector, Err(ContractError::OraclePriceUnavailable));
+
+            // The Ed25519 arm ignores the per-adapter flags.
+            assert_eq!(
+                verify_market_outcome(&env, market_id, &market, AdapterType::Ed25519, outcome, &proof),
+                Ok(())
+            );
+        });
+    }
 }
 
 #[cfg(test)]
