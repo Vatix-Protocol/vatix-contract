@@ -808,3 +808,6 @@ Part of the [Vatix Protocol](https://github.com/vatix-protocol)
 
 <!-- handsoff-issue-1479 -->
 - #1479: Hold is_money_path in contracts/market/src/lib.rs to its documented behavior
+
+<!-- handsoff-issue-1480 -->
+- #1480: Hold set_outcome_token in contracts/market/src/lib.rs to its documented behavior
