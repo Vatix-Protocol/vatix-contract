@@ -805,3 +805,6 @@ Part of the [Vatix Protocol](https://github.com/vatix-protocol)
 
 <!-- handsoff-issue-1477 -->
 - #1477: Hold assert_position_token_parity in contracts/market/src/reconciliation.rs to its documented behavior
+
+<!-- handsoff-issue-1479 -->
+- #1479: Hold is_money_path in contracts/market/src/lib.rs to its documented behavior
