@@ -805,3 +805,6 @@ Part of the [Vatix Protocol](https://github.com/vatix-protocol)
 
 <!-- handsoff-issue-1473 -->
 - #1473: Hold get_market_adapter_config in contracts/market/src/storage.rs to its documented behavior
+
+<!-- handsoff-issue-1474 -->
+- #1474: Hold get_fee_waivers in contracts/market/src/storage.rs to its documented behavior
