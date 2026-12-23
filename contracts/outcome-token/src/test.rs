@@ -519,6 +519,58 @@ fn pause_rejects_non_admin_and_sets_pause_flag() {
     assert!(!client.is_paused());
 }
 
+// ── #1483: Hold `pause` to its documented behavior ──────────────────────────
+
+#[test]
+fn pause_holds_to_documented_behavior() {
+    let env = Env::default();
+    let (client, admin, _market) = setup(&env);
+    let stranger = Address::generate(&env);
+    let user = Address::generate(&env);
+    let other = Address::generate(&env);
+
+    // Seed balance so `burn` and `transfer` reach the pause gate.
+    client.mint(&1u32, &user, &TokenKind::Yes, &100i128);
+    assert!(!client.is_paused());
+
+    // Documented error path: non-admin caller is rejected with Unauthorized
+    // and leaves the contract unpaused.
+    assert_eq!(
+        client.try_pause(&stranger),
+        Err(Ok(ContractError::Unauthorized))
+    );
+    assert!(!client.is_paused());
+
+    // Stored admin sets the pause flag, rejecting all token-mutating
+    // entrypoints (`mint`, `burn`, `transfer`) with `ContractPaused`.
+    client.pause(&admin);
+    assert!(client.is_paused());
+    assert_eq!(
+        client.try_mint(&1u32, &user, &TokenKind::Yes, &10i128),
+        Err(Ok(ContractError::ContractPaused))
+    );
+    assert_eq!(
+        client.try_burn(&1u32, &user, &TokenKind::Yes, &10i128),
+        Err(Ok(ContractError::ContractPaused))
+    );
+    assert_eq!(
+        client.try_transfer(&1u32, &user, &other, &TokenKind::Yes, &10i128),
+        Err(Ok(ContractError::ContractPaused))
+    );
+
+    // Pause remains active until the stored admin calls `unpause`.
+    client.unpause(&admin);
+    assert!(!client.is_paused());
+    client.mint(&1u32, &user, &TokenKind::Yes, &10i128);
+    assert_eq!(client.balance(&1u32, &user, &TokenKind::Yes), 110i128);
+    client.burn(&1u32, &user, &TokenKind::Yes, &10i128);
+    assert_eq!(client.balance(&1u32, &user, &TokenKind::Yes), 100i128);
+    assert_eq!(
+        client.try_transfer(&1u32, &user, &other, &TokenKind::Yes, &10i128),
+        Err(Ok(ContractError::TransfersDisabled))
+    );
+}
+
 // ── #1284: unpause must stay admin-only and restore token operations ──────
 
 #[test]
@@ -560,7 +612,6 @@ fn unpause_is_admin_only_and_restores_normal_operations() {
         client.try_transfer(&1u32, &user, &other, &TokenKind::Yes, &10i128),
         Err(Ok(ContractError::TransfersDisabled))
     );
-}
 }
 
 // ── Issue #1036: transfer must assert_version before touching storage ─────
