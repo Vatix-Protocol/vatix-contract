@@ -808,3 +808,6 @@ Part of the [Vatix Protocol](https://github.com/vatix-protocol)
 
 <!-- handsoff-issue-1474 -->
 - #1474: Hold get_fee_waivers in contracts/market/src/storage.rs to its documented behavior
+
+<!-- handsoff-issue-1475 -->
+- #1475: Hold set_fee_cap_bps in contracts/market/src/storage.rs to its documented behavior
