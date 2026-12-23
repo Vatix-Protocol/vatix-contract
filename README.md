@@ -802,3 +802,15 @@ Part of the [Vatix Protocol](https://github.com/vatix-protocol)
 
 <!-- handsoff-issue-1296 -->
 - #1296: Add a regression test for assert_deposits_not_paused in contracts/treasury/src/storage.rs
+
+<!-- handsoff-issue-1449 -->
+- #1449: Hold prop_waived_user_withdraws_full_available_fee_free in contracts/market/src/withdraw_fuzz.rs to its documented behavior
+
+<!-- handsoff-issue-1481 -->
+- #1481: Hold initialize in contracts/market/src/lib.rs to its documented behavior
+
+<!-- handsoff-issue-1482 -->
+- #1482: Hold get_fee_waiver in contracts/market/src/lib.rs to its documented behavior
+
+<!-- handsoff-issue-1483 -->
+- #1483: Hold pause in contracts/outcome-token/src/lib.rs to its documented behavior
