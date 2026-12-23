@@ -802,3 +802,15 @@ Part of the [Vatix Protocol](https://github.com/vatix-protocol)
 
 <!-- handsoff-issue-1296 -->
 - #1296: Add a regression test for assert_deposits_not_paused in contracts/treasury/src/storage.rs
+
+<!-- handsoff-issue-1473 -->
+- #1473: Hold get_market_adapter_config in contracts/market/src/storage.rs to its documented behavior
+
+<!-- handsoff-issue-1474 -->
+- #1474: Hold get_fee_waivers in contracts/market/src/storage.rs to its documented behavior
+
+<!-- handsoff-issue-1475 -->
+- #1475: Hold set_fee_cap_bps in contracts/market/src/storage.rs to its documented behavior
+
+<!-- handsoff-issue-1476 -->
+- #1476: Hold has_oracle_adapters in contracts/market/src/storage.rs to its documented behavior
