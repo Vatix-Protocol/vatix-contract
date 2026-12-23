@@ -808,3 +808,6 @@ Part of the [Vatix Protocol](https://github.com/vatix-protocol)
 
 <!-- handsoff-issue-1481 -->
 - #1481: Hold initialize in contracts/market/src/lib.rs to its documented behavior
+
+<!-- handsoff-issue-1482 -->
+- #1482: Hold get_fee_waiver in contracts/market/src/lib.rs to its documented behavior
