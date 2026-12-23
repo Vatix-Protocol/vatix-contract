@@ -811,3 +811,6 @@ Part of the [Vatix Protocol](https://github.com/vatix-protocol)
 
 <!-- handsoff-issue-1482 -->
 - #1482: Hold get_fee_waiver in contracts/market/src/lib.rs to its documented behavior
+
+<!-- handsoff-issue-1483 -->
+- #1483: Hold pause in contracts/outcome-token/src/lib.rs to its documented behavior
