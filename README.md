@@ -805,3 +805,6 @@ Part of the [Vatix Protocol](https://github.com/vatix-protocol)
 
 <!-- handsoff-issue-1469 -->
 - #1469: Hold export_oracle_test_vector in contracts/market/src/oracle.rs to its documented behavior
+
+<!-- handsoff-issue-1470 -->
+- #1470: Hold sign in contracts/market/src/oracle.rs to its documented behavior
