@@ -805,3 +805,6 @@ Part of the [Vatix Protocol](https://github.com/vatix-protocol)
 
 <!-- handsoff-issue-1449 -->
 - #1449: Hold prop_waived_user_withdraws_full_available_fee_free in contracts/market/src/withdraw_fuzz.rs to its documented behavior
+
+<!-- handsoff-issue-1481 -->
+- #1481: Hold initialize in contracts/market/src/lib.rs to its documented behavior
