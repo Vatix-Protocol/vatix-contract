@@ -802,3 +802,6 @@ Part of the [Vatix Protocol](https://github.com/vatix-protocol)
 
 <!-- handsoff-issue-1296 -->
 - #1296: Add a regression test for assert_deposits_not_paused in contracts/treasury/src/storage.rs
+
+<!-- handsoff-issue-1473 -->
+- #1473: Hold get_market_adapter_config in contracts/market/src/storage.rs to its documented behavior
