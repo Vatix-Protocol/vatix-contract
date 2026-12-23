@@ -811,3 +811,6 @@ Part of the [Vatix Protocol](https://github.com/vatix-protocol)
 
 <!-- handsoff-issue-1471 -->
 - #1471: Hold pyth_enabled_returns_unauthorized_oracle in contracts/market/src/oracle.rs to its documented behavior
+
+<!-- handsoff-issue-1472 -->
+- #1472: Hold get_collateral_balance in contracts/market/src/storage.rs to its documented behavior
