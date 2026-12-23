@@ -802,3 +802,6 @@ Part of the [Vatix Protocol](https://github.com/vatix-protocol)
 
 <!-- handsoff-issue-1296 -->
 - #1296: Add a regression test for assert_deposits_not_paused in contracts/treasury/src/storage.rs
+
+<!-- handsoff-issue-1469 -->
+- #1469: Hold export_oracle_test_vector in contracts/market/src/oracle.rs to its documented behavior
