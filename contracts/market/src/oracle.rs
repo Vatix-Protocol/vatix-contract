@@ -1880,6 +1880,93 @@ mod tests {
             );
         });
     }
+
+    /// `generate_keypair_and_sign` generates a fresh ed25519 keypair and signs
+    /// `construct_oracle_message(market_id, outcome)`. The returned `(pubkey,
+    /// signature)` must verify against that exact message, and must NOT verify
+    /// against the message for the opposite outcome or a different market id.
+    #[test]
+    fn test_generate_keypair_and_sign_documented_behavior() {
+        let env = Env::default();
+        let market_id = 17u32;
+        let outcome = true;
+
+        let (pubkey, signature) = generate_keypair_and_sign(&env, market_id, outcome);
+
+        // The returned signature verifies against construct_oracle_message for
+        // the same (market_id, outcome).
+        let message = construct_oracle_message(&env, market_id, outcome);
+        assert!(
+            verify_ed25519_safe(&pubkey, &message, &signature),
+            "signature must verify against construct_oracle_message(market_id, outcome)"
+        );
+
+        // Failure path: the message for the opposite outcome is different, so
+        // the same signature must not verify against it.
+        let opposite_message = construct_oracle_message(&env, market_id, !outcome);
+        assert!(
+            !verify_ed25519_safe(&pubkey, &opposite_message, &signature),
+            "signature must not verify against the opposite outcome"
+        );
+
+        // Failure path: a different market id produces a different message.
+        let other_market_message = construct_oracle_message(&env, market_id + 1, outcome);
+        assert!(
+            !verify_ed25519_safe(&pubkey, &other_market_message, &signature),
+            "signature must not verify against a different market id"
+        );
+    }
+
+    /// `generate_keypair_and_sign_v2` generates a fresh ed25519 keypair and
+    /// signs `construct_oracle_message_v2(passphrase_hash, market_id, outcome,
+    /// valid_until, epoch)`. The returned `(pubkey, signature)` must verify
+    /// against that exact message, and must NOT verify if any field differs.
+    #[test]
+    fn test_generate_keypair_and_sign_v2_documented_behavior() {
+        let env = Env::default();
+        let passphrase_hash = BytesN::from_array(&env, &[0xABu8; 32]);
+        let market_id = 19u32;
+        let outcome = false;
+        let valid_until = 9_000u64;
+        let epoch = 5u32;
+
+        let (pubkey, signature) =
+            generate_keypair_and_sign_v2(&env, &passphrase_hash, market_id, outcome, valid_until, epoch);
+
+        // The returned signature verifies against construct_oracle_message_v2
+        // for the exact same set of fields.
+        let message =
+            construct_oracle_message_v2(&env, &passphrase_hash, market_id, outcome, valid_until, epoch);
+        assert!(
+            verify_ed25519_safe(&pubkey, &message, &signature),
+            "signature must verify against construct_oracle_message_v2 for the same inputs"
+        );
+
+        // Failure path: a different passphrase_hash changes the message.
+        let other_hash = BytesN::from_array(&env, &[0xCDu8; 32]);
+        let other_message =
+            construct_oracle_message_v2(&env, &other_hash, market_id, outcome, valid_until, epoch);
+        assert!(
+            !verify_ed25519_safe(&pubkey, &other_message, &signature),
+            "signature must not verify with a different passphrase_hash"
+        );
+
+        // Failure path: the opposite outcome produces a different message.
+        let opposite_message =
+            construct_oracle_message_v2(&env, &passphrase_hash, market_id, !outcome, valid_until, epoch);
+        assert!(
+            !verify_ed25519_safe(&pubkey, &opposite_message, &signature),
+            "signature must not verify against the opposite outcome"
+        );
+
+        // Failure path: a different epoch produces a different message.
+        let other_epoch_message =
+            construct_oracle_message_v2(&env, &passphrase_hash, market_id, outcome, valid_until, epoch + 1);
+        assert!(
+            !verify_ed25519_safe(&pubkey, &other_epoch_message, &signature),
+            "signature must not verify with a different epoch"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2159,6 +2246,268 @@ mod threshold_tests {
         assert_eq!(
             verify_threshold_signatures(&env, market_id, outcome, &signers, &all_sigs, 0),
             Err(ContractError::UnauthorizedOracle)
+        );
+    }
+
+    /// Generate a V2 keypair and sign `construct_oracle_message_v2`.
+    fn sign_v2(
+        env: &Env,
+        passphrase_hash: &BytesN<32>,
+        market_id: u32,
+        outcome: bool,
+        valid_until: u64,
+        epoch: u32,
+    ) -> (BytesN<32>, BytesN<64>) {
+        use ed25519_dalek::{Signer, SigningKey};
+        use rand::rngs::OsRng;
+        let signing_key = SigningKey::generate(&mut OsRng);
+        let message =
+            construct_oracle_message_v2(env, passphrase_hash, market_id, outcome, valid_until, epoch);
+        let sig = signing_key.sign(message.to_array().as_slice());
+        (
+            BytesN::from_array(env, &signing_key.verifying_key().to_bytes()),
+            BytesN::from_array(env, &sig.to_bytes()),
+        )
+    }
+
+    /// `verify_threshold_signatures_v2` is documented as: verify a quorum of
+    /// V2 Ed25519 signatures for multi-signer threshold resolution, subject to
+    /// the same adapter-only lock and network binding as the single-signer V2
+    /// path (#898).
+    ///
+    /// Pins:
+    /// - quorum met when enough valid V2 sigs are present.
+    /// - empty signers / zero quorum → `UnauthorizedOracle`.
+    /// - quorum exceeds signers count → `UnauthorizedOracle`.
+    /// - signature expired (ledger timestamp > valid_until) → `InvalidSignature`.
+    /// - signature signed for a different passphrase_hash (network binding) → rejected.
+    /// - duplicate signers → `InvalidSignature`.
+    /// - equivocating signer (signed opposite outcome) → `InvalidSignature`.
+    /// - zeroed entries count as failures but do not abort the loop.
+    #[test]
+    fn threshold_v2_documented_behavior() {
+        let env = Env::default();
+        env.ledger().set_timestamp(100);
+
+        let passphrase = BytesN::from_array(&env, &[0x11u8; 32]);
+        let other_passphrase = BytesN::from_array(&env, &[0x22u8; 32]);
+        let market_id = 7u32;
+        let outcome = true;
+        let valid_until = 1_000u64;
+        let epoch = 2u32;
+        let zero_sig = BytesN::from_array(&env, &[0u8; 64]);
+
+        let (pk1, sig1) = sign_v2(&env, &passphrase, market_id, outcome, valid_until, epoch);
+        let (pk2, sig2) = sign_v2(&env, &passphrase, market_id, outcome, valid_until, epoch);
+        let (pk3, sig3) = sign_v2(&env, &passphrase, market_id, outcome, valid_until, epoch);
+
+        let make_signers = |env: &Env, keys: &[BytesN<32>]| -> Vec<BytesN<32>> {
+            let mut v = Vec::new(env);
+            for k in keys {
+                v.push_back(k.clone());
+            }
+            v
+        };
+        let make_sigs = |env: &Env, sigs: &[BytesN<64>]| -> Vec<BytesN<64>> {
+            let mut v = Vec::new(env);
+            for s in sigs {
+                v.push_back(s.clone());
+            }
+            v
+        };
+
+        let signers = make_signers(&env, &[pk1.clone(), pk2.clone(), pk3.clone()]);
+
+        // Quorum met: 2-of-3 valid sigs.
+        assert_eq!(
+            verify_threshold_signatures_v2(
+                &env,
+                &passphrase,
+                market_id,
+                outcome,
+                valid_until,
+                epoch,
+                &signers,
+                &make_sigs(&env, &[sig1.clone(), sig2.clone(), zero_sig.clone()]),
+                2,
+            ),
+            Ok(())
+        );
+
+        // All three valid meets quorum 3.
+        assert_eq!(
+            verify_threshold_signatures_v2(
+                &env,
+                &passphrase,
+                market_id,
+                outcome,
+                valid_until,
+                epoch,
+                &signers,
+                &make_sigs(&env, &[sig1.clone(), sig2.clone(), sig3.clone()]),
+                3,
+            ),
+            Ok(())
+        );
+
+        // Zeroed entry first does not abort the loop; the two later valid sigs
+        // still meet quorum 2.
+        assert_eq!(
+            verify_threshold_signatures_v2(
+                &env,
+                &passphrase,
+                market_id,
+                outcome,
+                valid_until,
+                epoch,
+                &signers,
+                &make_sigs(&env, &[zero_sig.clone(), sig2.clone(), sig3.clone()]),
+                2,
+            ),
+            Ok(())
+        );
+
+        // Too few valid sigs: only 1 valid, quorum 2 unmet.
+        assert_eq!(
+            verify_threshold_signatures_v2(
+                &env,
+                &passphrase,
+                market_id,
+                outcome,
+                valid_until,
+                epoch,
+                &signers,
+                &make_sigs(&env, &[sig1.clone(), zero_sig.clone(), zero_sig.clone()]),
+                2,
+            ),
+            Err(ContractError::InvalidSignature)
+        );
+
+        // Empty signers → UnauthorizedOracle.
+        let empty: Vec<BytesN<32>> = Vec::new(&env);
+        assert_eq!(
+            verify_threshold_signatures_v2(
+                &env,
+                &passphrase,
+                market_id,
+                outcome,
+                valid_until,
+                epoch,
+                &empty,
+                &make_sigs(&env, &[sig1.clone()]),
+                1,
+            ),
+            Err(ContractError::UnauthorizedOracle)
+        );
+
+        // Zero quorum → UnauthorizedOracle.
+        assert_eq!(
+            verify_threshold_signatures_v2(
+                &env,
+                &passphrase,
+                market_id,
+                outcome,
+                valid_until,
+                epoch,
+                &signers,
+                &make_sigs(&env, &[sig1.clone(), sig2.clone(), sig3.clone()]),
+                0,
+            ),
+            Err(ContractError::UnauthorizedOracle)
+        );
+
+        // Quorum exceeds signers count → UnauthorizedOracle.
+        let one_signer = make_signers(&env, &[pk1.clone()]);
+        assert_eq!(
+            verify_threshold_signatures_v2(
+                &env,
+                &passphrase,
+                market_id,
+                outcome,
+                valid_until,
+                epoch,
+                &one_signer,
+                &make_sigs(&env, &[sig1.clone()]),
+                2,
+            ),
+            Err(ContractError::UnauthorizedOracle)
+        );
+
+        // Network binding: a sig produced for a different passphrase_hash is rejected.
+        let (pk_other, sig_other) =
+            sign_v2(&env, &other_passphrase, market_id, outcome, valid_until, epoch);
+        let one_other = make_signers(&env, &[pk_other.clone()]);
+        assert_eq!(
+            verify_threshold_signatures_v2(
+                &env,
+                &passphrase,
+                market_id,
+                outcome,
+                valid_until,
+                epoch,
+                &one_other,
+                &make_sigs(&env, &[sig_other]),
+                1,
+            ),
+            Err(ContractError::InvalidSignature),
+            "sig for a different network passphrase_hash must be rejected"
+        );
+
+        // Expiry: ledger timestamp past valid_until → InvalidSignature.
+        env.ledger().set_timestamp(valid_until + 1);
+        assert_eq!(
+            verify_threshold_signatures_v2(
+                &env,
+                &passphrase,
+                market_id,
+                outcome,
+                valid_until,
+                epoch,
+                &signers,
+                &make_sigs(&env, &[sig1.clone(), sig2.clone(), sig3.clone()]),
+                1,
+            ),
+            Err(ContractError::InvalidSignature),
+            "expired valid_until must be rejected"
+        );
+        env.ledger().set_timestamp(100);
+
+        // Duplicate signers → InvalidSignature.
+        let dup_signers = make_signers(&env, &[pk1.clone(), pk1.clone()]);
+        assert_eq!(
+            verify_threshold_signatures_v2(
+                &env,
+                &passphrase,
+                market_id,
+                outcome,
+                valid_until,
+                epoch,
+                &dup_signers,
+                &make_sigs(&env, &[sig1.clone(), sig1.clone()]),
+                1,
+            ),
+            Err(ContractError::InvalidSignature),
+            "duplicate signers must be rejected"
+        );
+
+        // Equivocation: signer produced a sig for the opposite outcome → InvalidSignature.
+        let (pk_equivoc, sig_equivoc) =
+            sign_v2(&env, &passphrase, market_id, !outcome, valid_until, epoch);
+        let one_equivoc = make_signers(&env, &[pk_equivoc]);
+        assert_eq!(
+            verify_threshold_signatures_v2(
+                &env,
+                &passphrase,
+                market_id,
+                outcome,
+                valid_until,
+                epoch,
+                &one_equivoc,
+                &make_sigs(&env, &[sig_equivoc]),
+                1,
+            ),
+            Err(ContractError::InvalidSignature),
+            "equivocating signer (signed opposite outcome) must be rejected"
         );
     }
 }
@@ -2566,5 +2915,102 @@ mod adapter_fallback_tests {
             Bytes::from_slice(&env, ORACLE_DOMAIN_SEPARATOR_V2),
             "V2 preimage must lead with ORACLE_DOMAIN_SEPARATOR_V2"
         );
+    }
+
+    /// `verify_via_reflector` dispatches to the on-chain Reflector adapter
+    /// when it is enabled and configured for `market_id`; otherwise falls back
+    /// to Ed25519 (#680).  Three branches are documented:
+    ///
+    /// 1. Adapter disabled (default) → Ed25519 fallback, valid signature
+    ///    accepted and invalid signature rejected.
+    /// 2. Adapter enabled + no `oracle-adapter` Cargo feature → fail-closed
+    ///    with `UnauthorizedOracle` (#778), regardless of the signature.
+    /// 3. Adapter enabled + `oracle-adapter` feature compiled in + no
+    ///    `MarketAdapterConfig` for `market_id` → `OraclePriceUnavailable`
+    ///    (misconfiguration fails closed rather than silently falling back).
+    #[test]
+    fn verify_via_reflector_documented_behavior() {
+        use ed25519_dalek::{Signer, SigningKey};
+        use rand::rngs::OsRng;
+
+        let env = Env::default();
+        let contract_id = env.register(crate::MarketContract, ());
+        let market_id = 55u32;
+        let outcome = true;
+
+        let signing_key = SigningKey::generate(&mut OsRng);
+        let message = construct_oracle_message(&env, market_id, outcome);
+        let proof =
+            BytesN::from_array(&env, &signing_key.sign(message.to_array().as_slice()).to_bytes());
+        let market = make_reflector_market(
+            &env,
+            BytesN::from_array(&env, &signing_key.verifying_key().to_bytes()),
+        );
+        let zero_proof = BytesN::from_array(&env, &[0u8; 64]);
+
+        env.as_contract(&contract_id, || {
+            // Branch 1a: adapter disabled, valid Ed25519 proof → accepted.
+            assert_eq!(
+                verify_market_outcome(&env, market_id, &market, AdapterType::Reflector, outcome, &proof),
+                Ok(()),
+                "disabled Reflector adapter must fall back to Ed25519 and accept a valid proof"
+            );
+
+            // Branch 1b: adapter disabled, invalid proof → Ed25519 rejection.
+            assert_eq!(
+                verify_market_outcome(
+                    &env,
+                    market_id,
+                    &market,
+                    AdapterType::Reflector,
+                    outcome,
+                    &zero_proof,
+                ),
+                Err(ContractError::InvalidSignature),
+                "disabled Reflector adapter must fall back to Ed25519 and reject an invalid proof"
+            );
+
+            // Branch 2 / 3: adapter enabled.
+            crate::storage::set_adapter_enabled(&env, &AdapterType::Reflector, true);
+
+            // Without the `oracle-adapter` feature the contract fails closed
+            // with UnauthorizedOracle; with the feature compiled in but no
+            // MarketAdapterConfig stored it fails with OraclePriceUnavailable.
+            let result = verify_market_outcome(
+                &env,
+                market_id,
+                &market,
+                AdapterType::Reflector,
+                outcome,
+                &proof,
+            );
+            #[cfg(not(feature = "oracle-adapter"))]
+            assert_eq!(
+                result,
+                Err(ContractError::UnauthorizedOracle),
+                "enabled Reflector without oracle-adapter feature must fail closed"
+            );
+            #[cfg(feature = "oracle-adapter")]
+            assert_eq!(
+                result,
+                Err(ContractError::OraclePriceUnavailable),
+                "enabled Reflector with oracle-adapter feature but no config must fail closed"
+            );
+
+            // Fail-closed: even a proof the Ed25519 fallback would accept is
+            // rejected once the adapter is enabled.
+            assert_ne!(
+                verify_market_outcome(
+                    &env,
+                    market_id,
+                    &market,
+                    AdapterType::Reflector,
+                    outcome,
+                    &proof,
+                ),
+                Ok(()),
+                "enabled Reflector adapter must never silently fall back to Ed25519"
+            );
+        });
     }
 }
