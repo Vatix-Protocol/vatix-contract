@@ -811,3 +811,15 @@ Part of the [Vatix Protocol](https://github.com/vatix-protocol)
 
 <!-- handsoff-issue-1480 -->
 - #1480: Hold set_outcome_token in contracts/market/src/lib.rs to its documented behavior
+
+<!-- handsoff-issue-1469 -->
+- #1469: Hold export_oracle_test_vector in contracts/market/src/oracle.rs to its documented behavior
+
+<!-- handsoff-issue-1470 -->
+- #1470: Hold sign in contracts/market/src/oracle.rs to its documented behavior
+
+<!-- handsoff-issue-1471 -->
+- #1471: Hold pyth_enabled_returns_unauthorized_oracle in contracts/market/src/oracle.rs to its documented behavior
+
+<!-- handsoff-issue-1472 -->
+- #1472: Hold get_collateral_balance in contracts/market/src/storage.rs to its documented behavior
