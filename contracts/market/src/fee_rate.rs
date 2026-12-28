@@ -87,4 +87,45 @@ mod tests {
             );
         });
     }
+
+    /// Issue #1478: `set_fee_rate_bps` stores the provided rate in basis
+    /// points, is admin-only, and accepts only `0..=MAX_FEE_RATE_BPS`.
+    #[test]
+    fn test_set_fee_rate_bps_documented_behavior() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(crate::MarketContract, ());
+        let admin = <Address as TestAddress>::generate(&env);
+        let non_admin = <Address as TestAddress>::generate(&env);
+        env.as_contract(&contract_id, || {
+            crate::storage::set_version(&env);
+            crate::storage::set_admin(&env, &admin);
+        });
+
+        env.as_contract(&contract_id, || {
+            // Stores the provided rate in basis points.
+            set_fee_rate_bps(&env, &admin, 1234).unwrap();
+            assert_eq!(get_fee_rate_bps(&env), 1234);
+
+            // Boundary values within `0..=MAX_FEE_RATE_BPS` succeed.
+            set_fee_rate_bps(&env, &admin, 0).unwrap();
+            assert_eq!(get_fee_rate_bps(&env), 0);
+            set_fee_rate_bps(&env, &admin, MAX_FEE_RATE_BPS).unwrap();
+            assert_eq!(get_fee_rate_bps(&env), MAX_FEE_RATE_BPS);
+
+            // Values outside the range fail and leave storage untouched.
+            assert_eq!(
+                set_fee_rate_bps(&env, &admin, MAX_FEE_RATE_BPS + 1),
+                Err(ContractError::InvalidFeeRate)
+            );
+            assert_eq!(get_fee_rate_bps(&env), MAX_FEE_RATE_BPS);
+
+            // Non-admin callers fail and leave storage untouched.
+            assert_eq!(
+                set_fee_rate_bps(&env, &non_admin, 100),
+                Err(ContractError::NotAdmin)
+            );
+            assert_eq!(get_fee_rate_bps(&env), MAX_FEE_RATE_BPS);
+        });
+    }
 }

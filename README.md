@@ -803,6 +803,39 @@ Part of the [Vatix Protocol](https://github.com/vatix-protocol)
 <!-- handsoff-issue-1296 -->
 - #1296: Add a regression test for assert_deposits_not_paused in contracts/treasury/src/storage.rs
 
+<!-- handsoff-issue-1477 -->
+- #1477: Hold assert_position_token_parity in contracts/market/src/reconciliation.rs to its documented behavior
+
+<!-- handsoff-issue-1479 -->
+- #1479: Hold is_money_path in contracts/market/src/lib.rs to its documented behavior
+
+<!-- handsoff-issue-1480 -->
+- #1480: Hold set_outcome_token in contracts/market/src/lib.rs to its documented behavior
+
+<!-- handsoff-issue-1469 -->
+- #1469: Hold export_oracle_test_vector in contracts/market/src/oracle.rs to its documented behavior
+
+<!-- handsoff-issue-1470 -->
+- #1470: Hold sign in contracts/market/src/oracle.rs to its documented behavior
+
+<!-- handsoff-issue-1471 -->
+- #1471: Hold pyth_enabled_returns_unauthorized_oracle in contracts/market/src/oracle.rs to its documented behavior
+
+<!-- handsoff-issue-1472 -->
+- #1472: Hold get_collateral_balance in contracts/market/src/storage.rs to its documented behavior
+
+<!-- handsoff-issue-1473 -->
+- #1473: Hold get_market_adapter_config in contracts/market/src/storage.rs to its documented behavior
+
+<!-- handsoff-issue-1474 -->
+- #1474: Hold get_fee_waivers in contracts/market/src/storage.rs to its documented behavior
+
+<!-- handsoff-issue-1475 -->
+- #1475: Hold set_fee_cap_bps in contracts/market/src/storage.rs to its documented behavior
+
+<!-- handsoff-issue-1476 -->
+- #1476: Hold has_oracle_adapters in contracts/market/src/storage.rs to its documented behavior
+
 <!-- handsoff-issue-1449 -->
 - #1449: Hold prop_waived_user_withdraws_full_available_fee_free in contracts/market/src/withdraw_fuzz.rs to its documented behavior
 
